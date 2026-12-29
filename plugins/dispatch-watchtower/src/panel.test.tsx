@@ -85,6 +85,59 @@ test('live push, one-click diagnostic requests and manual copy fallback', async 
   assert.deepEqual(view.refusals, [])
 })
 
+test('manual L1 and L2 pings work with automation off and explain skipped dispatches in both languages', async () => {
+  const calls: unknown[] = []
+  const data = (skipped: boolean): Snapshot => ({
+    ...empty,
+    counts: { ...empty.counts, L1: 1, L2: 1 },
+    workers: [
+      {
+        ...buildTask(),
+        wake: { count: 0, last: {}, status: { kind: skipped ? 'no_dispatch' : 'auto_wake_disabled' } }
+      },
+      {
+        ...buildTask(),
+        level: 'L2',
+        trigger: 'idle',
+        failures: 0,
+        terminalId: 'review',
+        paneKey: 'review',
+        sessionId: 'review-session',
+        lastActivity: Date.now() - 1_300_000,
+        wake: { count: 0, last: {}, status: { kind: skipped ? 'live_active' : 'auto_wake_disabled' } }
+      }
+    ]
+  })
+  view = await mount(panel, {
+    host: mockHost({
+      settings: { language: 'zh-CN', autoWakeCoordinator: false },
+      requests: {
+        'quota.get': { state: 'ok', checkedAt: Date.now(), providers: [] },
+        'tower.snapshot': data(false),
+        'worker.wake': (input) => {
+          calls.push(input)
+          return { kind: input.level === 'L1' ? 'no_dispatch' : 'live_active' }
+        }
+      }
+    })
+  })
+  assert.equal(calls.length, 0)
+  await view.press({ text: '喊总控看看' })
+  await view.press({ text: '叫总控来锤' })
+  assert.deepEqual(calls, [
+    { key: 'term', sessionId: 'past', level: 'L1' },
+    { key: 'review', sessionId: 'review-session', level: 'L2' }
+  ])
+  await view.post('tower.changed', data(true))
+  assert.ok(view.find({ text: '非受管派工任务，跳过唤醒。' }))
+  assert.ok(view.find({ text: 'Orca 原生复核显示仍在活动，跳过唤醒。' }))
+  await view.press({ text: '中 / EN' })
+  assert.ok(view.find({ text: 'Not a supervised dispatch; skipping ping.' }))
+  assert.ok(view.find({ text: 'Orca reports live activity; skipping ping.' }))
+  assert.ok(view.find({ text: 'Ping coordinator' }))
+  assert.ok(view.find({ text: 'Bonk via coordinator' }))
+})
+
 test('manual wake errors expire on fresh status, escalation or removal of the worker', async () => {
   const task = buildTask()
   const initial = { ...empty, workers: [task], counts: { ...empty.counts, L1: 1 } }
@@ -454,6 +507,26 @@ test('routing conflict retains the draft and reload requires explicit confirmati
   await view.press({ label: '重新读取路由文件' })
   await view.press({ text: '重新加载' })
   assert.equal(view.valueOf({ label: '备注' }), '')
+})
+
+test('a Live update rechecks a 30-second-old quota error without waiting five minutes', async () => {
+  let calls = 0
+  view = await mount(panel, {
+    host: mockHost({
+      settings: { language: 'en' },
+      requests: {
+        'tower.snapshot': empty,
+        'quota.get': () =>
+          calls++ === 0
+            ? { state: 'error', checkedAt: Date.now() - 31_000, providers: [] }
+            : { state: 'ok', checkedAt: Date.now(), providers: [] }
+      }
+    })
+  })
+  assert.ok(view.find({ text: /Quota check failed/ }))
+  await view.post('tower.changed', empty)
+  assert.equal(calls, 2)
+  assert.equal(view.find({ text: /Quota check failed/ }), null)
 })
 
 test('quota stays quiet at 15%, highlights low windows and shows a single Live warning on errors', async () => {

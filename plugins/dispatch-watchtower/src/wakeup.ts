@@ -3,52 +3,99 @@ import { messages } from './i18n'
 import type { Locale, WakeLevel, WakeState, WakeStatus } from './protocol'
 
 export type Workspace = {
+  id?: string
   path: string
   name: string
-  project?: string | null
   branch: string | null
   hostId?: string | null
 }
-type Ownership = { bot: string } | { kind: 'home_of_bot' | 'no_owner' | 'unmatched_workspace' }
-type Row = { path: string; name: string; project: string; owner: Ownership }
+type Ownership =
+  | { bot: string; worktreeId: string; chat?: string }
+  | { kind: 'home_of_bot' | 'no_owner' | 'unmatched_workspace' }
+type Row = { worktreeId: string; path: string; owner: Ownership }
+type Dispatch = { dispatchId: string; terminal: string | null; workspace: string | null }
 const validBot = /^[A-Za-z0-9][A-Za-z0-9 _-]{0,63}$/
+const validId = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/
 
-// Only the header and its immediately following worktree selector are evidence.
-// Agent descriptions below them can contain arbitrary user text.
+function resultOf(output: string) {
+  const data = JSON.parse(output)
+  if (data?.ok === false || !data?.result) throw new Error('Invalid CLI result')
+  return data.result
+}
+
+// Keep only identity and routing fields. The listing may also contain prompts and previews.
 export function parseWorktrees(output: string): Row[] {
+  const { worktrees } = resultOf(output)
+  if (!Array.isArray(worktrees)) throw new Error('Missing workspace list')
   const rows: Row[] = []
-  const lines = output.split(/\r?\n/)
-  for (let i = 0; i < lines.length - 1; i++) {
-    if (!/^\S/.test(lines[i]) || !lines[i].includes(' · host=local · ')) continue
-    const [name, project, host, ...details] = lines[i].split(' · ')
-    if (!name || !project || host !== 'host=local') continue
-    const selector = /^--worktree id:(?:[^\s]+?::|folder:\S+\s+)(.+)$/.exec(lines[i + 1])
-    if (!selector) continue
-    const owners = details.filter((part) => part.startsWith('under bot '))
-    const bot = owners.length === 1 ? owners[0].slice('under bot '.length).trim() : ''
-    const owner: Ownership = details.some((part) => /^home of bot(?: |$)/.test(part))
-      ? { kind: 'home_of_bot' }
-      : validBot.test(bot)
-        ? { bot }
-        : { kind: 'no_owner' }
-    rows.push({ name, project: project.replace(/ \(folder\)$/, ''), path: selector[1], owner })
+  for (const row of worktrees) {
+    if (row?.hostId !== 'local' || typeof row.worktreeId !== 'string' || !row.worktreeId) continue
+    const { worktreeId, bot } = row
+    const chat = row.botOwner?.originChatSessionId
+    let owner: Ownership
+    if (row.botHome === true) owner = { kind: 'home_of_bot' }
+    else if (typeof bot !== 'string' || !validBot.test(bot)) owner = { kind: 'no_owner' }
+    else {
+      owner = { worktreeId, bot }
+      if (typeof chat === 'string' && validId.test(chat)) owner.chat = chat
+    }
+    rows.push({ worktreeId, path: typeof row.path === 'string' ? row.path : '', owner })
   }
   return rows
 }
 
 export function ownerFor(rows: Row[], workspace: Workspace): Ownership {
   const skip = { kind: 'unmatched_workspace' } as const
-  if (workspace.hostId && workspace.hostId !== 'local') return skip
-  const exact = rows.filter((r) => workspace.path && r.path === workspace.path)
-  if (exact.length) return exact.length === 1 ? exact[0].owner : skip
-  const fallback = rows.filter(
-    (r) => r.name === workspace.name && (!workspace.project || r.project === workspace.project)
+  if (workspace.hostId !== 'local') return skip
+  const ids = rows.filter((r) => r.worktreeId === workspace.id)
+  if (ids.length) return ids.length === 1 ? ids[0].owner : skip
+  const paths = rows.filter((r) => workspace.path && r.path === workspace.path)
+  return paths.length === 1 ? paths[0].owner : skip
+}
+
+function parseDispatches(output: string): Dispatch[] {
+  const { workers } = resultOf(output)
+  if (!Array.isArray(workers)) throw new Error('Missing dispatch list')
+  return workers
+    .filter(
+      (row) => row?.host === 'local' && (row.terminalState === undefined || row.terminalState === 'active')
+    )
+    .map(({ dispatchId, terminal, workspace }) => ({ dispatchId, terminal, workspace }))
+}
+
+function dispatchFor(rows: Dispatch[], worktreeId: string, terminalId: string | null) {
+  const exact = rows.filter((r) => terminalId && r.terminal === terminalId)
+  const matches = exact.length ? exact : rows.filter((r) => r.workspace === worktreeId)
+  if (matches.length !== 1) return
+  const { workspace, dispatchId } = matches[0]
+  if (workspace && workspace !== worktreeId) return
+  if (typeof dispatchId === 'string' && validId.test(dispatchId)) return dispatchId
+}
+
+function checkProjection(
+  output: string,
+  dispatchId: string,
+  worktreeId: string,
+  idle: boolean
+): WakeStatus | undefined {
+  const { projection } = resultOf(output)
+  if (!projection) return { kind: 'error' }
+  const { stage, liveness, host, workspace } = projection
+  if (
+    (projection.dispatchId !== undefined && projection.dispatchId !== dispatchId) ||
+    (host && host.kind !== 'local') ||
+    (workspace && workspace.id !== worktreeId) ||
+    liveness?.verdict === 'exited' ||
+    ['completed', 'settled', 'failed', 'stopped'].includes(stage?.dispatch)
   )
-  return fallback.length === 1 ? fallback[0].owner : skip
+    return { kind: 'stale' }
+  if (idle && liveness?.verdict === 'live' && stage?.activity === 'active') return { kind: 'live_active' }
+  if (typeof stage?.dispatch !== 'string' || !stage.dispatch) return { kind: 'error' }
 }
 
 export type WakeRequest = {
   workspace?: Workspace
+  terminalId: string | null
   level: WakeLevel
   locale: Locale
   tag: string
@@ -61,7 +108,7 @@ export type WakeRequest = {
 }
 
 // Keep workspace metadata separate from display titles, tool payloads and CLI output.
-function message(req: WakeRequest, workspace: Workspace, now: number) {
+function message(req: WakeRequest, workspace: Workspace, dispatchId: string, now: number) {
   const zh = req.locale === 'zh-CN'
   const t = messages[req.locale]
   const folder = workspace.path.split(/[\\/]/).filter(Boolean).at(-1) || ''
@@ -81,9 +128,12 @@ function message(req: WakeRequest, workspace: Workspace, now: number) {
       ? (zh ? '静默 ' : 'Quiet for ') + duration
       : t.triggers.failures(req.failures) + ' (' + duration + ')'
   const review = 'python3 ~/.agents/skills/orca-model-routing/scripts/get_routing.py --slot S4 --json'
+  const inspect =
+    'orca orchestration worker-show --dispatch ' + dispatchId + ' --environment local --full --json'
   const body = zh
     ? [
         '工作区 ' + name + ' · 分支 ' + branch + ' · 任务 #' + id + ' · ' + reason,
+        inspect,
         '先核对任务的实时状态，聊天模式下的长任务可能仍在运行。若有失败，先查第一次失败的原因。',
         '若已到 L2 或确认卡住，运行 ' + review + '，考虑请另一模型家族做只读复核。',
         t.circuitBreaker,
@@ -91,6 +141,7 @@ function message(req: WakeRequest, workspace: Workspace, now: number) {
       ]
     : [
         'Workspace ' + name + ' · Branch ' + branch + ' · Worker #' + id + ' · ' + reason,
+        inspect,
         'Inspect the live worker first. Long chat tasks may still be running. Check the first failure if any.',
         'At L2 or if genuinely stuck, run ' +
           review +
@@ -104,22 +155,34 @@ function message(req: WakeRequest, workspace: Workspace, now: number) {
 export function wakeBridge(run = execute, now = Date.now) {
   const cli = cliCommand()
   const options = { shell: false, timeout: 15_000, maxBuffer: 1024 * 1024 } as const
-  let cache: Row[] = []
-  let expires = 0
-  let pending: Promise<Row[]> | undefined
-  async function discover() {
-    if (now() < expires) return cache
-    pending ??= run(cli, ['worktree', 'ps', '--since', '7d', '--environment', 'local'], options)
-      .then((output) => {
-        cache = parseWorktrees(output)
-        expires = now() + 60_000
-        return cache
-      })
-      .finally(() => {
-        pending = undefined
-      })
-    return pending
+  function cached<T>(args: string[], parse: (raw: string) => T, ttl: number) {
+    let cache: T | undefined
+    let expires = 0
+    let pending: Promise<T> | undefined
+    return async () => {
+      if (cache !== undefined && now() < expires) return cache
+      pending ??= run(cli, args, options)
+        .then((raw) => {
+          cache = parse(raw)
+          expires = now() + ttl
+          return cache
+        })
+        .finally(() => {
+          pending = undefined
+        })
+      return pending
+    }
   }
+  const worktrees = cached(
+    ['worktree', 'ps', '--since', '7d', '--environment', 'local', '--json'],
+    parseWorktrees,
+    60_000
+  )
+  const dispatches = cached(
+    ['orchestration', 'worker-list', '--terminal-state', 'active', '--environment', 'local', '--json'],
+    parseDispatches,
+    30_000
+  )
 
   // The worker owns this ledger for just one incident. Reserve before sending:
   // a timed-out CLI may already have delivered the message.
@@ -140,16 +203,37 @@ export function wakeBridge(run = execute, now = Date.now) {
     }
     const skip = blocked()
     if (skip) return skip
-    if (!req.workspace) return { kind: 'unmatched_workspace' }
+    if (req.workspace?.hostId !== 'local') return { kind: 'unmatched_workspace' }
     try {
-      const owner = ownerFor(await discover(), req.workspace)
+      const owner = ownerFor(await worktrees(), req.workspace)
       if (!('bot' in owner)) return owner
       if (!current()) return { kind: 'stale' }
-      // Another request can reserve a slot while both await the same discovery.
+      const dispatchId = dispatchFor(await dispatches(), owner.worktreeId, req.terminalId)
+      if (!dispatchId) return { kind: 'no_dispatch' }
+      if (!current()) return { kind: 'stale' }
+      // Always check the native projection afresh, even when both listings are cached.
+      const projection = await run(
+        cli,
+        [
+          'orchestration',
+          'worker-show',
+          '--dispatch',
+          dispatchId,
+          '--environment',
+          'local',
+          '--full',
+          '--json'
+        ],
+        options
+      )
+      if (!current()) return { kind: 'stale' }
+      const decision = checkProjection(projection, dispatchId, owner.worktreeId, req.trigger === 'idle')
+      if (decision) return decision
+      // Another request can reserve a slot during the lookups.
       const conflict = blocked()
       if (conflict) return conflict
       const time = now()
-      const { subject, body } = message(req, req.workspace, time)
+      const { subject, body } = message(req, req.workspace, dispatchId, time)
       ledger.last[req.level] = time
       if (!req.manual) ledger.count++
       if (persist) {
@@ -167,6 +251,7 @@ export function wakeBridge(run = execute, now = Date.now) {
           'plugin:dispatch-watchtower',
           '--to',
           'bot:' + owner.bot,
+          ...(owner.chat ? ['--chat', owner.chat] : []),
           '--type',
           'handoff',
           '--subject',

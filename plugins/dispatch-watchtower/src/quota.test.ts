@@ -34,6 +34,14 @@ test('quota reads the checked time and only window metadata, excluding aliases a
   assert.ok(!JSON.stringify(partial).includes('discard'))
 })
 
+test('empty quota windows fail for Codex and Antigravity but not for local Pi readiness', () => {
+  for (const agent of ['codex', 'antigravity', 'pi']) {
+    const data = parseQuota(JSON.stringify({ channels: [{ agent, ok: true, windows: [] }] }), 0)
+    assert.equal(data.state, agent === 'pi' ? 'ok' : 'error')
+    assert.equal(data.providers[0].ok, agent === 'pi')
+  }
+})
+
 test('quota checks prefer the repository, coalesce requests, expire at five minutes and refresh on demand', async () => {
   let now = 100
   let calls = 0
@@ -42,7 +50,7 @@ test('quota checks prefer the repository, coalesce requests, expire at five minu
       calls++
       assert.equal(file, 'python3')
       assert.deepEqual(argv, [quotaPaths()[0], '--json'])
-      assert.equal(options.timeout, 12_000)
+      assert.equal(options.timeout, 30_000)
       assert.equal(options.shell, false)
       assert.ok(options.maxBuffer > 0 && options.maxBuffer <= 1024 * 1024)
       return report
@@ -60,6 +68,44 @@ test('quota checks prefer the repository, coalesce requests, expire at five minu
   await probe()
   await probe(true)
   assert.equal(calls, 3)
+})
+
+test('quota errors expire after 30 seconds and a recovered probe keeps the five-minute TTL', async () => {
+  let now = 0
+  let calls = 0
+  const probe = quotaProbe(
+    async () => {
+      if (++calls === 1) throw new Error('timeout')
+      return report
+    },
+    () => true,
+    () => now
+  )
+  assert.equal((await probe()).state, 'error')
+  now = 29_999
+  assert.equal((await probe()).state, 'error')
+  assert.equal(calls, 1)
+  now++
+  assert.equal((await probe()).state, 'ok')
+  now += 299_999
+  await probe()
+  assert.equal(calls, 2)
+})
+
+test('a missing quota helper stays cached for five minutes', async () => {
+  let now = 0
+  let installed = false
+  const probe = quotaProbe(
+    async () => report,
+    () => installed,
+    () => now
+  )
+  assert.equal((await probe()).state, 'unavailable')
+  installed = true
+  now = 299_999
+  assert.equal((await probe()).state, 'unavailable')
+  now++
+  assert.equal((await probe()).state, 'ok')
 })
 
 test('missing, fallback, bad JSON, timeout and invalid percentages degrade safely', async () => {

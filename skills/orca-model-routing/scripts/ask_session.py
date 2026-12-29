@@ -16,14 +16,19 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 
 
+def error_text(message: str) -> str:
+    return message.strip().replace(str(pathlib.Path.home()), "~")[:500]
+
+
 def detect_default_model() -> str:
-    env_model = os.environ.get("ORCA_ASK_SESSION_MODEL")
+    env_model = os.environ.get("ORCA_ASK_SESSION_MODEL", "").strip()
     if env_model:
         return env_model
     cfg_path = pathlib.Path.home() / ".pi/agent/models.json"
@@ -41,37 +46,44 @@ def detect_default_model() -> str:
                 ):
                     if preferred in ids:
                         return f"{pname}/{preferred}"
-                if ids:
-                    return f"{pname}/{ids[0]}"
-        except Exception:
+        except (OSError, ValueError, TypeError, AttributeError):
             pass
-    return "DeepSeek-V4.1-Flash-1214"
+    raise RuntimeError("No preferred Pi model found. Specify --model <provider>/<model-id> or set ORCA_ASK_SESSION_MODEL.")
+
+
+def archive_flag(binary: str) -> str:
+    override = os.environ.get("ORCA_OBELISK_ARCHIVE_FLAG")
+    if override is not None:
+        return override
+    help_result = subprocess.run([binary, "--help"], capture_output=True, text=True, timeout=10)
+    help_text = (help_result.stdout or "") + "\n" + (help_result.stderr or "")
+    for flag in ("--archive", "--air"):
+        if re.search(rf"(?<![\w-]){flag}(?![\w-])", help_text):
+            return flag
+    return ""
 
 
 def run_obelisk_query(js_code: str, use_archive: bool = False) -> object:
     cmd_name = "obelisk-history" if use_archive else "obelisk"
-    binary = shutil.which(cmd_name) or shutil.which("obelisk")
+    binary = shutil.which(cmd_name)
     if not binary:
         raise RuntimeError(f"{cmd_name} not found in PATH")
     with tempfile.TemporaryDirectory(prefix="obq_") as td:
         qfile = pathlib.Path(td) / "query.mjs"
         qfile.write_text(js_code, encoding="utf-8")
         cmd = [binary]
-        if use_archive and pathlib.Path(binary).name == "obelisk-history":
-            archive_flag = os.environ.get("ORCA_OBELISK_ARCHIVE_FLAG", "--archive")
-            if archive_flag:
-                cmd.append(archive_flag)
+        if use_archive and (flag := archive_flag(binary)):
+            cmd.append(flag)
         cmd.extend(["--query", str(qfile)])
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         if proc.returncode != 0:
-            err_tail = (proc.stderr or proc.stdout).strip()[-500:]
-            raise RuntimeError(f"{cmd_name} failed: {err_tail}")
+            raise RuntimeError(f"{cmd_name} failed: {error_text(proc.stderr or proc.stdout)}")
         out = proc.stdout.strip()
         idx_obj = out.find("{")
         idx_arr = out.find("[")
         starts = [i for i in (idx_obj, idx_arr) if i >= 0]
         if not starts:
-            raise RuntimeError(f"Unexpected obelisk output: {out[:300]}")
+            raise RuntimeError(f"Unexpected output from {cmd_name}")
         return json.loads(out[min(starts):])
 
 
@@ -137,44 +149,71 @@ def find_pi_session_file(session_id: str) -> pathlib.Path | None:
     base = pathlib.Path.home() / ".pi/agent/sessions"
     if not base.exists():
         return None
-    clean_id = session_id.split(":")[-1]
-    for p in base.rglob(f"*{clean_id}*.jsonl"):
-        if p.is_file():
-            return p
-    return None
+    # A qualified ID from another provider must never open a Pi session.
+    clean_id = session_id.removeprefix("pi:")
+    if not clean_id or ":" in clean_id:
+        return None
+    files = sorted(p for p in base.rglob("*.jsonl") if clean_id in p.name and p.is_file())
+    exact = [p for p in files if clean_id in (p.name, p.stem)]
+    matches = exact or files
+    if len(matches) > 1:
+        print("Ambiguous Pi session. Specify an exact filename or stem.", file=sys.stderr)
+        for path in matches:
+            print(f"  - {path.name}", file=sys.stderr)
+        raise SystemExit(3)
+    return matches[0] if matches else None
 
 
-def fetch_session_transcript(session_id: str, max_chars: int, use_archive: bool) -> tuple[dict, list[dict]]:
+def fetch_session_transcript(
+    session_id: str, max_chars: int, use_archive: bool, machine: str | None = None
+) -> tuple[dict, list[dict]]:
     js = f"""
 const sid = {json.dumps(session_id)};
-const meta = sql(`SELECT id, source, project_path, title, started_at, ended_at FROM sessions WHERE id = ? OR id LIKE ? LIMIT 3`, sid, "%" + sid);
-if (!meta.length) return {{ found: false, meta: [], messages: [] }};
-const target = meta[0];
+const select = "SELECT id, source, project_path, title, started_at, ended_at FROM sessions";
+let candidates = sql(select + " WHERE id = ?", sid);
+if (!candidates.length) {{
+  const suffix = "%" + sid.replace(/[!%_]/g, c => "!" + c);
+  candidates = sql(select + " WHERE id LIKE ? ESCAPE '!' ORDER BY ended_at DESC LIMIT 10", suffix);
+}}
+if (candidates.length !== 1) return {{ candidates, messages: [] }};
 const msgs = sql(
   `SELECT role, content_type, timestamp, text
    FROM messages
    WHERE session_id = ? AND content_type = 'text' AND is_meta = 0 AND visibility = 'visible'
      AND text IS NOT NULL AND LENGTH(TRIM(text)) > 0
    ORDER BY rowid ASC`,
-  target.id
+  candidates[0].id
 );
-return {{ found: true, candidates: meta, meta: target, messages: msgs }};
+return {{ candidates, messages: msgs }};
 """
     raw = run_obelisk_query(js, use_archive=use_archive)
-    if isinstance(raw, dict) and "found" not in raw:
-        for machine, payload in raw.items():
-            if isinstance(payload, dict) and payload.get("found"):
-                payload["meta"]["_machine"] = machine
-                raw = payload
-                break
-        else:
-            return {}, []
-    if not isinstance(raw, dict) or not raw.get("found"):
+    if not isinstance(raw, dict):
+        raise RuntimeError("Unexpected Obelisk session query result")
+    # Each archive index runs the query independently. Apply exact-ID
+    # precedence again across machines before considering a unique suffix.
+    indexes = {"local": raw} if isinstance(raw.get("candidates"), list) else raw
+    matches = []
+    for label, payload in indexes.items():
+        if machine is not None and label != machine:
+            continue
+        if not isinstance(payload, dict) or not isinstance(payload.get("candidates"), list):
+            raise RuntimeError("Incomplete Obelisk session query result")
+        for row in payload["candidates"]:
+            matches.append(({**row, "_machine": label}, payload["messages"]))
+    exact = [entry for entry in matches if entry[0]["id"] == session_id]
+    matches = exact or matches
+    if not matches:
         return {}, []
-
-    meta = raw["meta"]
-    meta["_candidates"] = raw.get("candidates") or [meta]
-    msgs = raw.get("messages") or []
+    if len(matches) > 1:
+        print("Ambiguous session. Specify an exact ID or narrow with --machine <name>.", file=sys.stderr)
+        for row, _ in matches:
+            title = " ".join((row.get("title") or "").splitlines())
+            print(
+                f"  - machine={row['_machine']} id={row['id']} source={row.get('source')} "
+                f"ended_at={row.get('ended_at')} title={title}", file=sys.stderr
+            )
+        raise SystemExit(3)
+    meta, msgs = matches[0]
 
     formatted = []
     total = 0
@@ -213,89 +252,76 @@ return {{ found: true, candidates: meta, meta: target, messages: msgs }};
 
 
 def cmd_ask(args: argparse.Namespace) -> int:
-    pi_bin = shutil.which("pi")
-    if not pi_bin:
-        print("Error: `pi` CLI not found in PATH.", file=sys.stderr)
-        return 1
+    if not args.session_id.strip():
+        raise RuntimeError("A session ID is required.")
+    pi_file = None
+    if not args.archive and not args.via_obelisk and args.machine is None:
+        pi_file = find_pi_session_file(args.session_id)
+
+    if pi_file is not None:
+        source = f"pi:{pi_file.name} (read-only native fork)"
+        extra = ["--fork", str(pi_file)]
+        user_prompt = (
+            "You are answering a read-only audit question from a temporary fork of a past session. "
+            "Answer ONLY from this conversation's actual record. Explicitly distinguish confirmed facts "
+            "from unverified items or rejected options. Do not claim current repo code still matches.\n\n"
+            f"Question: {args.question}"
+        )
+    else:
+        meta, chunks = fetch_session_transcript(
+            args.session_id, max_chars=args.max_chars, use_archive=args.archive, machine=args.machine
+        )
+        if not meta or not chunks:
+            print(f"Session {args.session_id!r} not found in obelisk index.", file=sys.stderr)
+            return 2
+
+        machine = meta["_machine"]
+        trunc_note = " [transcript head+tail truncated]" if chunks[0]["truncated"] else ""
+        source = f"{meta.get('id')} ({meta.get('source')} @ {machine}){trunc_note}"
+        system_prompt = (
+            "You are a read-only historical session auditor. Answer strictly from the provided transcript. "
+            "Quote concrete decisions, rejected alternatives, and what was left unverified. "
+            "If the transcript does not contain the answer, say so explicitly. Never fabricate."
+        )
+        extra = ["--system-prompt", system_prompt]
+        project_path = pathlib.Path(meta.get("project_path") or "")
+        user_prompt = (
+            f"Session metadata: id={meta.get('id')}, source={meta.get('source')}, machine={machine}, "
+            f"project={project_path.name}, ended={meta.get('ended_at') or meta.get('started_at')}\n\n"
+            f"Question: {args.question}\n\n"
+            f"=== TRANSCRIPT ===\n{chunks[0]['text']}"
+        )
+        if project_path.is_absolute() and project_path.name:
+            user_prompt = user_prompt.replace(str(project_path), project_path.name)
 
     model = args.model or detect_default_model()
-
-    if not args.archive and not args.via_obelisk:
-        pi_file = find_pi_session_file(args.session_id)
-        if pi_file is not None:
-            prompt = (
-                "You are answering a read-only audit question from a temporary fork of a past session. "
-                "Answer ONLY from this conversation's actual record. Explicitly distinguish confirmed facts "
-                "from unverified items or rejected options. Do not claim current repo code still matches.\n\n"
-                f"Question: {args.question}"
-            )
-            cmd = [
-                pi_bin,
-                "--fork",
-                str(pi_file),
-                "--no-session",
-                "--no-tools",
-                "--no-extensions",
-                "--model",
-                model,
-                "--thinking",
-                "low",
-                "-p",
-                prompt,
-            ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
-            if proc.returncode != 0:
-                print(proc.stderr or proc.stdout, file=sys.stderr)
-                return proc.returncode
-            print(f"Source: pi:{pi_file.name} (read-only native fork; recollection only — verify against current code)")
-            print("-" * 72)
-            print(proc.stdout.strip())
-            return 0
-
-    meta, chunks = fetch_session_transcript(args.session_id, max_chars=args.max_chars, use_archive=args.archive)
-    if not meta or not chunks:
-        print(f"Session {args.session_id!r} not found in obelisk index.", file=sys.stderr)
-        return 2
-
-    if len(meta.get("_candidates", [])) > 1:
-        print("Note: multiple matching session IDs found; using the first:", file=sys.stderr)
-        for c in meta["_candidates"]:
-            print(f"  - {c.get('id')} ({c.get('source')}, {c.get('ended_at') or c.get('started_at')})", file=sys.stderr)
-
-    transcript = chunks[0]["text"]
-    machine = meta.get("_machine", "local")
-    system_prompt = (
-        "You are a read-only historical session auditor. Answer strictly from the provided transcript. "
-        "Quote concrete decisions, rejected alternatives, and what was left unverified. "
-        "If the transcript does not contain the answer, say so explicitly. Never fabricate."
-    )
-    user_prompt = (
-        f"Session metadata: id={meta.get('id')}, source={meta.get('source')}, machine={machine}, "
-        f"project={meta.get('project_path')}, ended={meta.get('ended_at') or meta.get('started_at')}\n\n"
-        f"Question: {args.question}\n\n"
-        f"=== TRANSCRIPT ===\n{transcript}"
-    )
+    pi_bin = shutil.which("pi")
+    if not pi_bin:
+        raise RuntimeError("`pi` CLI not found in PATH.")
     cmd = [
         pi_bin,
         "-p",
         "--no-session",
         "--no-tools",
         "--no-extensions",
+        "--no-context-files",
+        "--no-skills",
+        "--no-mcp",
         "--model",
         model,
         "--thinking",
         "low",
-        "--system-prompt",
-        system_prompt,
-        user_prompt,
+        *extra,
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    # Pi print mode accepts a piped prompt. Keep questions and transcripts out of argv.
+    proc = subprocess.run(
+        cmd, input=user_prompt, capture_output=True, text=True, timeout=90 if pi_file else 120
+    )
     if proc.returncode != 0:
-        print(proc.stderr or proc.stdout, file=sys.stderr)
+        print(error_text(proc.stderr or proc.stdout or "Pi failed"), file=sys.stderr)
         return proc.returncode
 
-    trunc_note = " [transcript head+tail truncated]" if chunks[0]["truncated"] else ""
-    print(f"Source: {meta.get('id')} ({meta.get('source')} @ {machine}){trunc_note}")
+    print(f"Source: {source}")
     print("Caveat: Historical session recollection only — verify against current files/code before acting.")
     print("-" * 72)
     print(proc.stdout.strip())
@@ -316,14 +342,19 @@ def main() -> int:
     p_ask = sub.add_parser("ask", help="Ask a read-only question against a past session without mutating it.")
     p_ask.add_argument("session_id", help="Session ID (exact or unique suffix from search/obelisk).")
     p_ask.add_argument("question", help="Question to ask about prior decisions/unverified items.")
-    p_ask.add_argument("--model", default=None, help="Pi model (auto-detected from ~/.pi/agent/models.json if omitted).")
+    p_ask.add_argument("--model", help="Pi provider/model-id. Defaults to ORCA_ASK_SESSION_MODEL or a known fast model.")
     p_ask.add_argument("--max-chars", type=int, default=120000, help="Max transcript characters sent to model.")
     p_ask.add_argument("--archive", dest="archive", action="store_true", help="Read session from archived host.")
+    p_ask.add_argument("--machine", help="Only consider this machine label in Obelisk results.")
     p_ask.add_argument("--via-obelisk", action="store_true", help="Force obelisk transcript extraction even for Pi.")
     p_ask.set_defaults(func=cmd_ask)
 
     args = parser.parse_args()
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(error_text(f"Error: {exc}"), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

@@ -66,11 +66,11 @@ export function statusChanged(store: Store, event: Status) {
     return
   // A pane-only status and an independent hook can arrive before Orca links their IDs.
   if (terminal && pane && pane !== terminal) {
-    if (!pane.terminalId) {
+    if (!pane.terminalId && (!pane.sessionId || !event.sessionId || pane.sessionId === event.sessionId)) {
       terminal.sessionId ??= pane.sessionId
       terminal.workspaceListId ??= pane.workspaceListId
       terminal.lastActivity = Math.max(terminal.lastActivity, pane.lastActivity)
-      terminal.wake ??= pane.wake
+      if (pane.wake) terminal.wake ??= pane.wake
     }
     workers.splice(workers.indexOf(pane), 1)
   }
@@ -86,7 +86,7 @@ export function statusChanged(store: Store, event: Status) {
   const newSession = event.sessionId && worker.sessionId && worker.sessionId !== event.sessionId
   if (newTerminal) Object.assign(worker, fresh(started))
   if (newTerminal || newSession || (worker.state !== 'working' && event.state === 'working')) {
-    delete worker.wake
+    if (newTerminal || newSession) delete worker.wake
     delete worker.failureSince
     worker.failures = 0
     worker.level = 'working'

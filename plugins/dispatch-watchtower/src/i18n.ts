@@ -24,7 +24,7 @@ const en = {
   waitingCount: 'Waiting',
   flow: 'On track → L1 Quick look → L2 Bonk it',
   guide: (n: number, m: number) =>
-    `L1 starts at ${n} ${n === 1 ? 'tool failure' : 'consecutive tool failures'} or ${m} min quiet after an activity check. L2 doubles each threshold. Both can ping the coordinator.`,
+    `L1 starts at ${n} ${n === 1 ? 'tool failure' : 'consecutive tool failures'} or ${m} min quiet after an activity check. L2 doubles each threshold. Automatic pings for supervised local dispatches are off by default.`,
   waitingGuide: 'Waiting on you means Orca needs an approval or reply. No alert or ping is sent.',
   circuitBreaker:
     'The coordinator or workflow decides when to escalate to L3. Use Orca’s Needs you card only if two rounds fail to resolve the issue, requirements conflict, a decision is irreversible or high-risk, or a quota or authorization problem leaves no way forward.',
@@ -57,6 +57,8 @@ const en = {
     auto_wake_disabled: 'Auto-ping is off. You can still ping manually.',
     incident_cap: 'Both automatic pings used for this alert.',
     no_owner: 'No valid coordinator for this workspace.',
+    no_dispatch: 'Not a supervised dispatch; skipping ping.',
+    live_active: 'Orca reports live activity; skipping ping.',
     home_of_bot: 'Bot home workspace. Skipped to prevent a loop.',
     unmatched_workspace: 'No unique local workspace match.',
     error: 'Could not confirm the ping. Check the local CLI.',
@@ -185,7 +187,7 @@ const zh: Words = {
   waitingCount: '等你点一下',
   flow: '顺畅干活 → L1 简单看看 → L2 他有问题，锤他',
   guide: (n, m) =>
-    `工具连续失败 ${n} 次，或核对活动后确认已静默 ${m} 分钟，触发 L1。L2 的两项阈值翻倍。两级都可以自动喊总控。`,
+    `工具连续失败 ${n} 次，或核对活动后确认已静默 ${m} 分钟，触发 L1。L2 的两项阈值翻倍。自动唤醒默认关闭，仅适用于本机受管派工任务。`,
   waitingGuide: '“等你点一下”表示 Orca 正在等你审批或回复，不会触发告警或唤醒总控。',
   circuitBreaker:
     'L3 熔断由总控或工作流判断。只有调整两轮仍未解决、需求相互矛盾、面临不可逆或高风险决策，或确认配额、授权问题已阻断所有可行方案时，才通过 Orca 原生 Needs you 卡片请负责人介入。',
@@ -218,6 +220,8 @@ const zh: Words = {
     auto_wake_disabled: '自动唤醒已关，仍可手动喊总控。',
     incident_cap: '这次提醒已自动喊过两次总控。',
     no_owner: '这个工作区没有可联系的总控。',
+    no_dispatch: '非受管派工任务，跳过唤醒。',
+    live_active: 'Orca 原生复核显示仍在活动，跳过唤醒。',
     home_of_bot: '这是总控自己的工作区，跳过唤醒以免循环。',
     unmatched_workspace: '没能唯一匹配本机工作区。',
     error: '未能确认唤醒结果，请检查本机命令行。',

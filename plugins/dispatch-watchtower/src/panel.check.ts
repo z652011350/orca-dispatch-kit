@@ -18,8 +18,37 @@ const quota = (left: number): Quota => ({
 })
 const requests = { 'quota.get': quota(55) }
 
+function skippedPing(kind: 'no_dispatch' | 'live_active', quietMs: number) {
+  return {
+    terminalId: kind,
+    paneKey: kind,
+    sessionId: kind,
+    workspaceId: null,
+    workspaceListId: null,
+    state: 'working',
+    level: quietMs ? 'L2' : 'L1',
+    failures: quietMs ? 0 : 2,
+    stateStartedAt: now - quietMs,
+    lastActivity: now - quietMs,
+    wake: { count: 0, last: {}, status: { kind } }
+  }
+}
+
 export default defineCheck({
   empty: { results, requests },
+  skippedPings: {
+    results,
+    settings: { language: 'en', autoWakeCoordinator: false },
+    requests: {
+      'quota.get': { state: 'error', checkedAt: now, providers: [{ name: 'Codex', ok: false, windows: [] }] }
+    },
+    storage: {
+      'tower.v1': {
+        workers: [skippedPing('no_dispatch', 0), skippedPing('live_active', 1_380_000)],
+        resolved: []
+      }
+    }
+  },
   waiting: {
     results,
     requests,

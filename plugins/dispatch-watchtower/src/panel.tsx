@@ -30,7 +30,7 @@ import {
 } from 'orca'
 import { messages, resolveLocale, triggerText, wakeText, type Words } from './i18n'
 import { validSessionId } from './diagnostics'
-import { isAlert } from './protocol'
+import { isAlert, quotaTtl } from './protocol'
 import { loadRouting, Routing } from './routing-panel'
 import type { Diagnostic, Inventory, Level, Locale, Quota, Snapshot, WakeLevel, WorkerView } from './protocol'
 
@@ -106,7 +106,7 @@ async function loadQuota(force = false) {
   if (read(checking)) return
   set(checking, true)
   try {
-    set(quota, force ? await plugin.request('quota.refresh') : await plugin.request('quota.get'))
+    set(quota, await plugin.request(force ? 'quota.refresh' : 'quota.get', undefined, { timeoutMs: 35_000 }))
   } catch {
     set(quota, { state: 'error', checkedAt: Date.now(), providers: [] })
   } finally {
@@ -138,7 +138,9 @@ export function setup(ctx: PanelContext) {
       const issue = read(wakeError)
       if (issue && wakeSuperseded(data, issue.key, issue.level)) set(wakeError, null)
       set(tower, data)
-      if (read(tab) !== 'sessions' && Date.now() - (read(quota)?.checkedAt ?? 0) >= 300_000) void loadQuota()
+      const usage = read(quota)
+      if (read(tab) !== 'sessions' && (!usage || Date.now() - usage.checkedAt >= quotaTtl(usage.state)))
+        void loadQuota()
     }),
     settings.onDidChange(({ key }) => {
       if (key === 'language') void syncLanguage()
@@ -279,7 +281,7 @@ async function ping(w: WorkerView, key: string) {
         sessionId: w.sessionId,
         level
       },
-      { timeoutMs: 35_000 }
+      { timeoutMs: 65_000 }
     )
     if (status.kind === 'stale') showIssue('stale')
   } catch {

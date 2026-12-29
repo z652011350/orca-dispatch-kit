@@ -1,7 +1,7 @@
 # Dispatch Watchtower
 
 Control Tower **0.3.1** separates routine Orca prompts from L1 and L2 alerts.
-It checks session activity before escalating silence, pings the owning coordinator
+It checks session activity before escalating silence, can ping the owning coordinator
 and shows remaining quota above the model routes. In **Auto**, opening the panel reports Orca's
 language to the worker. Chinese locales select Simplified Chinese and all other
 locales select English. The worker remembers the last reported locale between
@@ -46,33 +46,48 @@ irreversible or high-risk, or a confirmed quota or authorization problem
 leaves no way forward. Watchtower timers and tool status codes cannot
 establish any of these conditions.
 
-`autoWakeCoordinator` defaults to **true**. On entering L1 or escalating to L2,
-the trusted worker looks up local ownership via `orca worktree ps --since 7d`
-(60-second cache). It matches the exact path first, then a unique workspace
-name and project when known. Only a valid **under bot** owner receives a
-local handoff via `orca orchestration send --from plugin:dispatch-watchtower --type handoff`.
-The plugin host has no sender terminal. Replies cannot reach the plugin,
-so the coordinator handles the alert in its own chat. Bot homes, ambiguous
-matches and missing owners are skipped. The CLI comes from `ORCA_CLI_COMMAND`
-or `orca`. Both commands run without a shell with a 15-second timeout.
+`autoWakeCoordinator` is **off by default**. Enable it to request automatic
+pings when a task enters L1 or L2. With it off, **Ping coordinator** (L1)
+and **Bonk via coordinator** (L2) still work. Both modes apply the same checks
+before contacting anyone. The card shows delivery, skips and errors.
 
-The alert shows delivery, skips and errors. **Ping coordinator** and
-**Bonk via coordinator** are available on L1 and L2 respectively, even with
-automation off. Both automatic and manual pings observe
-`wakeCooldownMinutes` (default 15, range 1–180) for
-the same worker and level. Each incident allows two automatic attempts,
-including uncertain timeouts. Recovery clears the incident. The message
-contains workspace, branch, short worker ID, reason, duration and guidance.
-It excludes titles, tool output and transcripts. A ping may start work in
-the coordinator's chat. Watchtower never runs the suggested review itself.
+1. Confirm a local workspace in Orca's inventory. Read ownership from
+   `orca worktree ps --since 7d --environment local --json` (60-second cache).
+   Match the worktree ID first, then a unique exact path. Ignore display names,
+   unknown or remote hosts, bot homes and invalid owners.
+2. Find one supervised local dispatch in
+   `orca orchestration worker-list --terminal-state active --environment local --json`
+   (30-second cache). Prefer the terminal ID and otherwise require one match
+   for the worktree ID. Skip ambiguous or unmanaged tasks.
+3. Run `orca orchestration worker-show --dispatch <id> --environment local --full --json`
+   before every ping. Skip exited or finished dispatches. For a silence alert,
+   also skip a live dispatch whose native activity is `active`. Explicit tool
+   failures still warrant inspection even while a task is active.
+4. Send a local handoff with `--from plugin:dispatch-watchtower --type handoff`.
+   A valid originating chat ID is passed via `--chat`. Otherwise Orca uses the
+   coordinator's default chat. The message includes the dispatch ID, workspace,
+   branch, short worker ID, reason, duration and guidance. It excludes titles,
+   tool output and transcripts. The coordinator handles the alert in its own
+   chat because replies cannot reach the plugin.
+
+Each command runs via `ORCA_CLI_COMMAND` or `orca` without a shell, with a
+15-second timeout. A ping may start work in the coordinator's chat. Watchtower
+never runs the suggested review itself.
+
+Automatic and manual pings share a cooldown per worker and level
+(`wakeCooldownMinutes`, default 15, range 1–180). Each incident allows two
+automatic attempts, including uncertain send timeouts. Recovery resets that
+budget but preserves the cooldown. A new session or terminal resets both.
 
 ## Quota
 
 **Routing** shows remaining percentages, local Pi readiness and the last
-check time. **Refresh** bypasses the five-minute cache. **Live** shows one
-warning only for a window below 15% or a probe error. A missing helper is
-reported in Routing. The worker runs `python3 check_quota.py --json` without
-a shell (12-second timeout), first looking in this repository's
+check time. **Refresh** bypasses the cache. Results and missing helpers
+are cached for five minutes. Errors expire after 30 seconds, including
+empty Codex or Antigravity window lists. Pi only checks local readiness.
+**Live** shows one warning for a window below 15% or a probe error.
+The worker runs `python3 check_quota.py --json` without
+a shell (30-second timeout), first looking in this repository's
 `skills/orca-model-routing/scripts/`, then under `~/.agents/skills/orca-model-routing/scripts/`.
 The check uses no model inference or remote Pi probe. Only known provider
 names, window metadata, percentages and check status reach the panel.

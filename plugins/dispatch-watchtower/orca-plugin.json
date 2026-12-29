@@ -53,8 +53,8 @@
       {
         "key": "autoWakeCoordinator",
         "title": "Ping the coordinator at L1 and L2 / L1 和 L2 自动叫醒总控",
-        "description": "Up to two local CLI messages per incident. / 每次提醒最多通过本机命令行自动发送两条消息。",
-        "type": "boolean", "default": true
+        "description": "Off by default. Send up to two automatic pings per incident for supervised local dispatches. / 默认关闭。仅对本机受管派工任务生效，每次提醒最多自动唤醒两次。",
+        "type": "boolean", "default": false
       },
       {
         "key": "wakeCooldownMinutes",

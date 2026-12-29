@@ -3,22 +3,51 @@ import { ownerFor, parseWorktrees, wakeBridge, type WakeRequest } from './wakeup
 import type { WakeState } from './protocol'
 import { cliCommand } from './local-process.mjs'
 
-const listing = [
-  'demo · repo · host=local · active 1m ago · under bot team bot',
-  '--worktree id:repo::/projects/demo',
-  '  last asked: under bot ignore',
-  'demo · other · host=local · active 1m ago · under bot other',
-  '--worktree id:other::/projects/other',
-  'desk · bots (folder) · host=local · active 2m ago · home of bot team bot',
-  '--worktree id:folder:desk  /projects/desk',
-  'plain · repo · host=local · active 2m ago',
-  '--worktree id:repo::/projects/plain',
-  '  last said: under bot ignore',
-  'remote · repo · host=remote · active 1m ago · under bot ignore',
-  '--worktree id:repo::/projects/remote'
-].join('\n')
+const worktreeId = 'repo::/projects/示例 项目'
+const workspace = {
+  id: worktreeId,
+  name: 'demo',
+  path: '/projects/示例 项目',
+  branch: 'fix/build',
+  hostId: 'local'
+}
+const local = {
+  worktreeId,
+  hostId: 'local',
+  path: workspace.path,
+  displayName: 'demo',
+  bot: 'team bot',
+  botOwner: { originChatSessionId: 'chat:demo-1' },
+  preview: 'discard'
+}
+const dispatch = {
+  dispatchId: 'ctx_demo',
+  host: 'local',
+  terminalState: 'active',
+  terminal: 'term',
+  workspace: worktreeId
+}
+const stage = { dispatch: 'dispatched', activity: 'quiet' }
+const projection = {
+  dispatchId: dispatch.dispatchId,
+  host: { kind: 'local', id: 'local' },
+  workspace: { id: worktreeId },
+  stage,
+  liveness: { verdict: 'live' }
+}
+const json = (result: object) => JSON.stringify({ ok: true, result })
+const listing = json({
+  worktrees: [
+    local,
+    { ...local, worktreeId: 'other', path: '/projects/other', bot: 'other' },
+    { ...local, worktreeId: 'desk', path: '/projects/desk', botHome: true },
+    { ...local, worktreeId: 'plain', path: '/projects/plain', bot: null },
+    { ...local, hostId: 'remote' }
+  ]
+})
 const request: WakeRequest = {
-  workspace: { name: 'demo', path: '/projects/demo', branch: 'fix/build' },
+  workspace,
+  terminalId: 'term',
   level: 'L1',
   locale: 'zh-CN',
   tag: 'abc123',
@@ -31,60 +60,155 @@ const request: WakeRequest = {
 }
 const incident = (): WakeState => ({ count: 0, last: {}, status: { kind: 'pending' } })
 
-test('worktree selectors win over names, fallbacks must be unique, local and owned', () => {
+function fixture(responses: Record<string, string> = {}, now = () => 600_000) {
+  const calls: string[][] = []
+  const defaults: Record<string, string> = {
+    ps: listing,
+    'worker-list': json({ workers: [dispatch] }),
+    'worker-show': json({ projection }),
+    send: ''
+  }
+  const wake = wakeBridge(async (file, args, options) => {
+    assert.equal(file, cliCommand())
+    assert.equal(options.shell, false)
+    assert.equal(options.timeout, 15_000)
+    assert.ok(options.maxBuffer > 0 && options.maxBuffer <= 1024 * 1024)
+    calls.push(args)
+    return responses[args[1]] ?? defaults[args[1]]
+  }, now)
+  return { wake, calls }
+}
+
+test('local worktree ID takes priority, exact paths support spaces and CJK, names never match', () => {
   const rows = parseWorktrees(listing)
   assert.equal(rows.length, 4)
-  assert.deepEqual(ownerFor(rows, request.workspace!), { bot: 'team bot' })
-  const other = { name: 'demo', path: '', branch: null }
-  assert.deepEqual(ownerFor(rows, other), { kind: 'unmatched_workspace' })
-  assert.deepEqual(ownerFor(rows, { ...other, project: 'other' }), { bot: 'other' })
-  assert.deepEqual(ownerFor(rows, { ...request.workspace!, hostId: 'remote' }), {
-    kind: 'unmatched_workspace'
-  })
-  for (const value of ['-flag', 'bad@bot', 'bad$name', 'x'.repeat(65)]) {
-    const unsafe = parseWorktrees(listing.replace('team bot', value))
-    assert.deepEqual(ownerFor(unsafe, request.workspace!), { kind: 'no_owner' })
+  assert.ok(!JSON.stringify(rows).includes('discard'))
+  const expected = { bot: 'team bot', worktreeId, chat: 'chat:demo-1' }
+  assert.deepEqual(ownerFor(rows, { ...workspace, path: '/projects/other' }), expected)
+  assert.deepEqual(ownerFor(rows, { ...workspace, id: 'other-id' }), expected)
+  const skip = { kind: 'unmatched_workspace' }
+  assert.deepEqual(ownerFor(rows, { ...workspace, id: undefined, path: '/projects/wrong' }), skip)
+  assert.deepEqual(ownerFor([...rows, rows[0]], workspace), skip)
+  assert.deepEqual(ownerFor([...rows, rows[0]], { ...workspace, id: undefined }), skip)
+  for (const hostId of [null, undefined, 'remote', 'unknown']) {
+    assert.deepEqual(ownerFor(rows, { ...workspace, hostId }), skip)
+    assert.deepEqual(ownerFor(parseWorktrees(json({ worktrees: [{ ...local, hostId }] })), workspace), skip)
+  }
+  for (const bot of ['-flag', 'bad@bot', 'bad$name', 'x'.repeat(65)]) {
+    const unsafe = parseWorktrees(json({ worktrees: [{ ...local, bot }] }))
+    assert.deepEqual(ownerFor(unsafe, workspace), { kind: 'no_owner' })
   }
 })
 
-test('manual and automatic requests skip bot homes, missing owners and unmatched workspaces', async () => {
-  const calls: string[][] = []
-  const wake = wakeBridge(async (_, args) => {
-    calls.push(args)
-    return listing
-  })
-  for (const [name, kind] of [
-    ['desk', 'home_of_bot'],
-    ['plain', 'no_owner'],
-    ['lost', 'unmatched_workspace']
-  ]) {
-    for (const manual of [true, false]) {
-      const workspace = { name, path: '/projects/' + name, branch: null }
-      assert.equal((await wake({ ...request, workspace, manual }, incident())).kind, kind)
+test('manual and automatic requests skip unknown hosts, bot homes, missing owners and unmatched workspaces', async () => {
+  const { wake, calls } = fixture()
+  for (const manual of [true, false]) {
+    for (const hostId of [null, undefined, 'remote']) {
+      assert.equal(
+        (await wake({ ...request, manual, workspace: { ...workspace, hostId } }, incident())).kind,
+        'unmatched_workspace'
+      )
+    }
+    for (const [id, kind] of [
+      ['desk', 'home_of_bot'],
+      ['plain', 'no_owner'],
+      ['lost', 'unmatched_workspace']
+    ]) {
+      const space = { ...workspace, id, path: '/projects/' + id }
+      assert.equal((await wake({ ...request, workspace: space, manual }, incident())).kind, kind)
     }
   }
-  assert.deepEqual(calls, [['worktree', 'ps', '--since', '7d', '--environment', 'local']])
+  assert.deepEqual(calls, [['worktree', 'ps', '--since', '7d', '--environment', 'local', '--json']])
 })
 
-test('automatic sends use fixed local arguments, independent cooldowns, two attempts and a 60s cache', async () => {
-  let time = 600_000
-  const calls: string[][] = []
-  const wake = wakeBridge(
-    async (file, args, options) => {
-      assert.equal(file, cliCommand())
-      assert.equal(options.shell, false)
-      assert.equal(options.timeout, 15_000)
-      assert.ok(options.maxBuffer > 0 && options.maxBuffer <= 1024 * 1024)
-      calls.push(args)
-      return listing
-    },
-    () => time
+test('a handoff needs one active local dispatch and cannot guess among terminals or workspaces', async () => {
+  const other = { ...dispatch, terminal: 'other', dispatchId: 'ctx_other' }
+  for (const workers of [
+    [],
+    [{ ...dispatch, host: 'remote' }],
+    [{ ...dispatch, host: undefined }],
+    [{ ...dispatch, terminalState: 'closed' }],
+    [{ ...dispatch, workspace: 'elsewhere' }],
+    [{ ...dispatch, dispatchId: '--invalid' }],
+    [dispatch, dispatch],
+    [other, { ...other, dispatchId: 'ctx_another' }]
+  ]) {
+    const { wake, calls } = fixture({ 'worker-list': json({ workers }) })
+    const state = incident()
+    assert.equal((await wake(request, state)).kind, 'no_dispatch')
+    assert.equal((await wake({ ...request, manual: true }, state)).kind, 'no_dispatch')
+    assert.deepEqual(
+      calls.map((args) => args[1]),
+      ['ps', 'worker-list']
+    )
+    assert.deepEqual(state, incident())
+  }
+  const { wake, calls } = fixture({ 'worker-list': json({ workers: [other, dispatch] }) })
+  assert.equal((await wake(request, incident())).kind, 'sent')
+  assert.equal(calls[2][3], dispatch.dispatchId)
+  assert.equal((await wake({ ...request, terminalId: null }, incident())).kind, 'no_dispatch')
+  assert.equal((await fixture().wake({ ...request, terminalId: null }, incident())).kind, 'sent')
+})
+
+test('completed, exited or changed dispatches are stale and consume no cooldown or budget', async () => {
+  for (const patch of [
+    { liveness: { verdict: 'exited' } },
+    { dispatchId: 'another' },
+    { host: { kind: 'remote' } },
+    { workspace: { id: 'other' } },
+    ...['completed', 'settled', 'failed', 'stopped'].map((dispatch) => ({ stage: { dispatch } }))
+  ]) {
+    const { wake, calls } = fixture({ 'worker-show': json({ projection: { ...projection, ...patch } }) })
+    const state = incident()
+    assert.equal((await wake(request, state)).kind, 'stale')
+    assert.deepEqual(
+      calls.map((args) => args[1]),
+      ['ps', 'worker-list', 'worker-show']
+    )
+    assert.deepEqual(state, incident())
+  }
+})
+
+test('native active verdict suppresses idle pings only, and is always checked again', async () => {
+  const active = { ...projection, stage: { ...stage, activity: 'active' } }
+  const { wake, calls } = fixture({ 'worker-show': json({ projection: active }) })
+  const state = incident()
+  assert.deepEqual(await wake(request, state), { kind: 'live_active' })
+  assert.deepEqual(state, incident())
+  assert.equal((await wake({ ...request, trigger: 'failures', failures: 2 }, state)).kind, 'sent')
+  assert.deepEqual(
+    calls.map((args) => args[1]),
+    ['ps', 'worker-list', 'worker-show', 'worker-show', 'send']
   )
+})
+
+test('automatic sends use local JSON discovery, independent TTLs, originating chat and a two-ping cap', async () => {
+  let time = 600_000
+  const { wake, calls } = fixture({}, () => time)
   const state = incident()
   assert.equal((await wake({ ...request, enabled: false }, state)).kind, 'auto_wake_disabled')
   assert.equal(calls.length, 0)
   assert.deepEqual(await wake(request, state), { kind: 'sent', bot: 'team bot', manual: false })
-  assert.deepEqual(calls[1].slice(0, -1), [
+  assert.deepEqual(calls[1], [
+    'orchestration',
+    'worker-list',
+    '--terminal-state',
+    'active',
+    '--environment',
+    'local',
+    '--json'
+  ])
+  assert.deepEqual(calls[2], [
+    'orchestration',
+    'worker-show',
+    '--dispatch',
+    'ctx_demo',
+    '--environment',
+    'local',
+    '--full',
+    '--json'
+  ])
+  assert.deepEqual(calls[3].slice(0, -1), [
     'orchestration',
     'send',
     '--environment',
@@ -93,50 +217,79 @@ test('automatic sends use fixed local arguments, independent cooldowns, two atte
     'plugin:dispatch-watchtower',
     '--to',
     'bot:team bot',
+    '--chat',
+    'chat:demo-1',
     '--type',
     'handoff',
     '--subject',
     '[Watchtower L1] 简单看看: demo',
     '--body'
   ])
-  assert.match(calls[1].at(-1)!, /fix\/build.*#abc123.*静默 10 分钟/)
-  assert.match(calls[1].at(-1)!, /聊天模式/)
-  assert.equal(
-    calls[1].at(-1)!.split('\n').at(-1),
-    '本消息由调度塔自动触发，无需回复（回复无法送达插件）；请在你的会话里直接核查并处理。'
-  )
+  const body = calls[3].at(-1)!
+  assert.match(body, /fix\/build.*#abc123.*静默 10 分钟/)
+  assert.match(body, /worker-show --dispatch ctx_demo/)
+  assert.match(body, /聊天模式/)
+  assert.match(body, /无需回复.*回复无法送达插件/)
+  assert.ok(!body.includes('discard'))
   assert.equal((await wake(request, state)).kind, 'cooldown')
-  time += 59_999
+  time += 29_999
   assert.equal(
     (await wake({ ...request, level: 'L2', trigger: 'failures', failures: 4 }, state)).kind,
     'sent'
   )
-  assert.equal(calls[2].at(-3), '[Watchtower L2] 他有问题，锤他: demo')
-  const zhBody = calls[2].at(-1)!
+  assert.equal(calls[5].at(-3), '[Watchtower L2] 他有问题，锤他: demo')
+  const zhBody = calls[5].at(-1)!
   assert.match(zhBody, /工具连续失败 4 次.*10 分钟/)
   assert.match(zhBody, /get_routing.py --slot S4 --json/)
   assert.match(zhBody, /总控或工作流.*两轮.*不可逆.*Needs you/)
   assert.equal((await wake(request, state)).kind, 'incident_cap')
   assert.equal(state.count, 2)
   time++
-  const next = incident()
-  assert.equal((await wake({ ...request, locale: 'en', level: 'L2' }, next)).kind, 'sent')
-  assert.equal(calls[3][0], 'worktree')
-  assert.equal(calls[4].at(-3), '[Watchtower L2] Bonk it: demo')
-  const enBody = calls[4].at(-1)!
+  assert.equal((await wake({ ...request, locale: 'en', level: 'L2' }, incident())).kind, 'sent')
+  assert.equal(calls[8].at(-3), '[Watchtower L2] Bonk it: demo')
+  const enBody = calls[8].at(-1)!
+  assert.match(enBody, /worker-show --dispatch ctx_demo/)
   assert.match(enBody, /Inspect the live worker first/)
   assert.match(enBody, /coordinator or workflow.*L3.*Needs you.*two rounds.*irreversible/)
-  assert.ok(!/rate limit|upstream outage|human prompt/i.test(enBody))
-  assert.equal(
-    enBody.split('\n').at(-1),
-    'Sent by Dispatch Watchtower; do not reply to this message. Inspect and handle it directly in your own chat.'
-  )
+  assert.match(enBody, /do not reply/)
   assert.ok(!/[\u4e00-\u9fff]/.test(enBody))
+  time += 30_000
+  await wake(request, incident())
+  assert.deepEqual(
+    calls.map((a) => a[1]),
+    [
+      'ps',
+      'worker-list',
+      'worker-show',
+      'send',
+      'worker-show',
+      'send',
+      'worker-list',
+      'worker-show',
+      'send',
+      'ps',
+      'worker-list',
+      'worker-show',
+      'send'
+    ]
+  )
 })
 
-test('CLI errors are opaque, ambiguous timeouts consume a slot, stale lookups never send', async () => {
+test('unsafe or missing origin chat IDs are never forwarded', async () => {
+  for (const originChatSessionId of [null, undefined, '--flag', 'two words', 'a'.repeat(129)]) {
+    const { wake, calls } = fixture({
+      ps: json({ worktrees: [{ ...local, botOwner: { originChatSessionId } }] })
+    })
+    assert.equal((await wake(request, incident())).kind, 'sent')
+    assert.ok(!calls.at(-1)!.includes('--chat'))
+  }
+})
+
+test('CLI errors stay opaque, only attempted sends consume a slot, stale lookups never send', async () => {
   const wake = wakeBridge(async (_, args) => {
-    if (args[0] === 'worktree') return listing
+    if (args[1] === 'ps') return listing
+    if (args[1] === 'worker-list') return json({ workers: [dispatch] })
+    if (args[1] === 'worker-show') return json({ projection })
     throw new Error('timeout: discard')
   })
   const state = incident()
@@ -145,24 +298,18 @@ test('CLI errors are opaque, ambiguous timeouts consume a slot, stale lookups ne
   assert.deepEqual(await wake(request, state), { kind: 'error' })
   assert.equal(state.count, 1)
   assert.equal((await wake(request, state)).kind, 'cooldown')
-  const offline = wakeBridge(async () => {
-    throw new Error('unavailable')
-  })
-  assert.deepEqual(await offline(request, incident()), { kind: 'error' })
+  for (const name of ['ps', 'worker-list', 'worker-show']) {
+    const invalid = fixture({ [name]: 'invalid' })
+    const ledger = incident()
+    assert.deepEqual(await invalid.wake(request, ledger), { kind: 'error' })
+    assert.deepEqual(ledger, incident())
+    assert.ok(!invalid.calls.some((a) => a[1] === 'send'))
+  }
 })
 
 test('simultaneous lookups share discovery, and a configured cooldown ends on its exact boundary', async () => {
   let clock = 0
-  let sent = 0
-  let scans = 0
-  const wake = wakeBridge(
-    async (_, args) => {
-      if (args[0] === 'worktree') scans++
-      else sent++
-      return listing
-    },
-    () => clock
-  )
+  const { wake, calls } = fixture({}, () => clock)
   const state = incident()
   const input = { ...request, cooldownMinutes: 1 }
   const results = await Promise.all([wake(input, state), wake(input, state)])
@@ -170,12 +317,12 @@ test('simultaneous lookups share discovery, and a configured cooldown ends on it
     results.map((result) => result.kind),
     ['sent', 'cooldown']
   )
-  assert.equal(scans, 1)
-  assert.equal(sent, 1)
+  assert.equal(calls.filter((args) => args[1] === 'ps').length, 1)
+  assert.equal(calls.filter((args) => args[1] === 'worker-list').length, 1)
   clock = 59_999
   assert.equal((await wake(input, state)).kind, 'cooldown')
   clock++
   assert.equal((await wake(input, state)).kind, 'sent')
-  assert.equal(sent, 2)
+  assert.equal(calls.filter((args) => args[1] === 'send').length, 2)
   assert.equal((await wake({ ...input, level: 'L2' }, state)).kind, 'incident_cap')
 })

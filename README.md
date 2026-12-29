@@ -104,8 +104,24 @@ python3 ~/.agents/skills/orca-model-routing/scripts/check_quota.py --probe-pi
 
 # CJK-safe historical session search & non-mutating read-only Q&A
 python3 ~/.agents/skills/orca-model-routing/scripts/ask_session.py search "keyword" --limit 10
-python3 ~/.agents/skills/orca-model-routing/scripts/ask_session.py ask <session_id> "Why was option B rejected?"
+python3 ~/.agents/skills/orca-model-routing/scripts/ask_session.py ask "<session_id>" "Why was option B rejected?"
 ```
+
+`ask` prefers an exact Pi filename or stem, or an exact Obelisk session ID.
+Ambiguous matches print the candidates and exit with code 3 before calling a
+model. Use a full ID or `--machine <name>` to select one Obelisk index.
+`--via-obelisk` skips native Pi file lookup.
+
+Both commands accept `--archive`, which requires `obelisk-history`. The helper
+checks its help for `--archive`, then `--air`, and passes no extra flag if
+neither is advertised. Set `ORCA_OBELISK_ARCHIVE_FLAG` to override detection,
+including an empty value to omit the flag.
+
+Search runs locally. Asking can send session content to the selected Pi model.
+Choose `--model <provider>/<model-id>` or set `ORCA_ASK_SESSION_MODEL`.
+Otherwise only configured models on the helper's preferred list qualify.
+The helper pipes the prompt to Pi and uses the project basename in transcript
+metadata. Review session content before sharing it with a provider.
 
 ## License
 

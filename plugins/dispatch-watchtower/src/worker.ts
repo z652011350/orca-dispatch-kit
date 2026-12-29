@@ -110,6 +110,14 @@ function sameRun(a: Worker, b: Worker) {
   return !!a.paneKey && a.paneKey === b.paneKey
 }
 
+// Recovery ends the incident and invalidates in-flight lookups. The same
+// terminal/session still owes the remainder of each level's cooldown.
+function cooldownOnly(w: Worker) {
+  const last = w.wake?.last
+  if (last && (last.L1 !== undefined || last.L2 !== undefined))
+    return { count: 0, last, status: { kind: 'not_sent' as const } }
+}
+
 let shutdown: (() => Promise<void>) | undefined
 export function deactivate() {
   return shutdown?.()
@@ -140,7 +148,7 @@ export default async function activate(orca: OrcaWorkerApi, run = execute) {
   }
 
   function workspace(w: Worker) {
-    return spaces.get(w.workspaceListId ?? '') || spaces.get(w.workspaceId ?? '')
+    return spaces.get(w.workspaceListId ?? w.workspaceId ?? '')
   }
 
   function label(w: Worker) {
@@ -206,14 +214,17 @@ export default async function activate(orca: OrcaWorkerApi, run = execute) {
     const ledger = (w.wake ??= { count: 0, last: {}, status: pending })
     ledger.status = pending
     const space = workspace(w)
+    const { terminalId, sessionId } = w
     const current = () =>
       !stopped &&
       store.workers.includes(w) &&
       w.level === level &&
+      w.terminalId === terminalId &&
+      w.sessionId === sessionId &&
       w.wake === ledger &&
       ledger.status === pending &&
       workspace(w) === space &&
-      (manual || settings.autoWakeCoordinator !== false)
+      (manual || settings.autoWakeCoordinator === true)
     // Persist reservations in write order before dispatching. If the host
     // stops during delivery, restart must still honor the cap and cooldown.
     function reserve() {
@@ -227,6 +238,7 @@ export default async function activate(orca: OrcaWorkerApi, run = execute) {
     return wake(
       {
         workspace: space,
+        terminalId,
         level,
         locale: locale(),
         tag: label(w).tag,
@@ -234,7 +246,7 @@ export default async function activate(orca: OrcaWorkerApi, run = execute) {
         trigger: failures ? 'failures' : 'idle',
         since: failures ? (w.failureSince ?? w.lastActivity) : w.lastActivity,
         manual,
-        enabled: settings.autoWakeCoordinator !== false,
+        enabled: settings.autoWakeCoordinator === true,
         cooldownMinutes: settings.wakeCooldownMinutes
       },
       ledger,
@@ -274,10 +286,15 @@ export default async function activate(orca: OrcaWorkerApi, run = execute) {
       counts[result.level]++
       const raised = rank[result.level] > rank[worker.level]
       worker.level = result.level
-      if (!isAlert(result.level)) delete worker.wake
-      else if (raised) {
+      if (!isAlert(result.level)) {
+        if (worker.wake && worker.wake.status.kind !== 'not_sent') {
+          const retained = cooldownOnly(worker)
+          if (retained) worker.wake = retained
+          else delete worker.wake
+        }
+      } else if (raised) {
         if (result.level === 'L2') notify = true
-        if (!stopped) void startWake(worker, result.level, false)
+        if (!stopped && settings.autoWakeCoordinator === true) void startWake(worker, result.level, false)
       }
       const info = label(worker)
       const title = titles.get(identity(worker))
@@ -291,13 +308,18 @@ export default async function activate(orca: OrcaWorkerApi, run = execute) {
       )
         info.name = title
       const view = { ...structuredClone(worker), ...info, trigger: result.trigger }
-      if (isAlert(result.level)) {
+      if (!isAlert(result.level)) delete view.wake
+      else {
         // An alert restored from a pre-bridge version must not cause a replay.
-        if (!view.wake || view.wake.status.kind === 'auto_wake_disabled') {
+        if (
+          !view.wake ||
+          view.wake.status.kind === 'auto_wake_disabled' ||
+          view.wake.status.kind === 'not_sent'
+        ) {
           view.wake = {
             count: view.wake?.count ?? 0,
             last: view.wake?.last ?? {},
-            status: { kind: settings.autoWakeCoordinator === false ? 'auto_wake_disabled' : 'not_sent' }
+            status: { kind: settings.autoWakeCoordinator === true ? 'not_sent' : 'auto_wake_disabled' }
           }
         }
       }
@@ -371,17 +393,15 @@ export default async function activate(orca: OrcaWorkerApi, run = execute) {
       // Reattach the budget only after a fresh event identifies the same
       // pane, session and uninterrupted working interval.
       const w = accepted.worker
-      if (
-        prior &&
-        !w.wake &&
-        w.state === 'working' &&
-        prior.state === 'working' &&
-        prior.sessionId === w.sessionId &&
-        prior.stateStartedAt === w.stateStartedAt
-      ) {
-        w.wake = prior.wake
-        w.level = prior.level
-        w.lastActivity = Math.max(w.lastActivity, prior.lastActivity)
+      if (prior && !w.wake && prior.sessionId === w.sessionId && !w.terminalId) {
+        if (w.state === 'working' && prior.state === 'working' && prior.stateStartedAt === w.stateStartedAt) {
+          w.wake = prior.wake
+          w.level = prior.level
+          w.lastActivity = Math.max(w.lastActivity, prior.lastActivity)
+        } else {
+          const retained = cooldownOnly(prior)
+          if (retained) w.wake = retained
+        }
       }
       const id = identity(accepted.worker)
       if (accepted.replaced) {
@@ -399,9 +419,19 @@ export default async function activate(orca: OrcaWorkerApi, run = execute) {
     })
   })
   orca.events.on('workspace.created', (event) =>
-    enqueue(() => {
-      const space = { path: event.path, branch: event.branch, name: workspaceLabel(event.path) }
-      spaces.set(event.workspaceListId ?? event.workspaceId, space)
+    enqueue(async () => {
+      // The event has no host ID. Never infer locality from a path or display name.
+      const id = event.workspaceListId ?? event.workspaceId
+      const inventory = await orca.host
+        .call('workspace.list', {}, { signal: AbortSignal.timeout(2000) })
+        .catch(() => null)
+      const space = inventory?.workspaces.find((w) => w.id === id && w.path === event.path) ?? {
+        id,
+        path: event.path,
+        branch: event.branch,
+        name: workspaceLabel(event.path)
+      }
+      spaces.set(id, space)
       spaces.set(event.workspaceId, space)
     })
   )

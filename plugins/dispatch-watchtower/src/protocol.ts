@@ -19,6 +19,8 @@ export type WakeStatus =
       kind:
         | 'home_of_bot'
         | 'no_owner'
+        | 'no_dispatch'
+        | 'live_active'
         | 'unmatched_workspace'
         | 'auto_wake_disabled'
         | 'incident_cap'
@@ -41,6 +43,7 @@ export type Quota = {
     windows: { group: 'Gemini' | 'Claude / GPT' | ''; span: string; left: number }[]
   }[]
 }
+export const quotaTtl = (state: Quota['state']) => (state === 'error' ? 30_000 : 300_000)
 export type Worker = {
   paneKey: string | null
   terminalId: string | null

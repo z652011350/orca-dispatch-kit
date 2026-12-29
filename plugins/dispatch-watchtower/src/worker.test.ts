@@ -151,10 +151,13 @@ test('HTTP status alone is activity, explicit tool results still control the str
 
 test('waiting and blocked pause monitoring without a ping, notification or recovery', async () => {
   const calls: string[] = []
-  const host = await start(mockHost({ results, settings: { notifyOwner: true } }), async (_, args) => {
-    calls.push(args[0])
-    return ps
-  })
+  const host = await start(
+    mockHost({ results: localResults, settings: { notifyOwner: true, autoWakeCoordinator: true } }),
+    async (_, args) => {
+      calls.push(args[0])
+      return ps
+    }
+  )
   await worker.emit('workspace.created', {
     workspaceId: 'work',
     kind: 'worktree',
@@ -308,6 +311,7 @@ test('a status joins provisional pane and terminal records without losing failur
   const data = await snapshot()
   assert.equal(data.workers.length, 1)
   assert.equal(data.workers[0].sessionId, 'session-demo')
+  assert.equal(data.warning, '')
   assert.equal(data.counts.L1, 1)
   await status({ terminalId: 'replacement', sessionId: undefined })
   assert.equal((await snapshot()).counts.working, 1)
@@ -592,7 +596,63 @@ test('a fresh agent timestamp wins independently of unavailable history, never a
   assert.equal((await snapshot()).counts.L2, 1)
 })
 
-const ps = 'demo · repo · host=local · active 1m ago · under bot team bot\n--worktree id:repo::/projects/demo'
+const space = {
+  id: 'work',
+  name: 'demo',
+  path: '/projects/demo',
+  branch: 'fix',
+  kind: 'worktree',
+  hostId: 'local'
+}
+const localResults = { ...results, 'workspace.list': { workspaces: [space], truncated: false } }
+const supervised = () => mockHost({ results: localResults, settings: { autoWakeCoordinator: true } })
+const tree = {
+  worktreeId: 'work',
+  path: space.path,
+  hostId: 'local',
+  bot: 'team bot',
+  botOwner: { originChatSessionId: 'chat-demo' }
+}
+const ps = JSON.stringify({ ok: true, result: { worktrees: [tree] } })
+function reply(args: string[]) {
+  if (args[1] === 'ps') return ps
+  if (args[1] === 'worker-list')
+    return JSON.stringify({
+      ok: true,
+      result: {
+        workers: [
+          {
+            dispatchId: 'ctx_demo',
+            host: 'local',
+            terminal: 'term',
+            terminalState: 'active',
+            workspace: 'work'
+          }
+        ]
+      }
+    })
+  if (args[1] === 'worker-show')
+    return JSON.stringify({
+      ok: true,
+      result: {
+        projection: {
+          dispatchId: 'ctx_demo',
+          host: { kind: 'local' },
+          workspace: { id: 'work' },
+          stage: { dispatch: 'dispatched', activity: 'quiet' },
+          liveness: { verdict: 'live' }
+        }
+      }
+    })
+  return ''
+}
+
+// Let the non-blocking CLI and the ordered reservation/status writes finish.
+async function afterWake() {
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  return (await snapshot()).workers[0].wake
+}
+
 async function demo() {
   await worker.emit('workspace.created', {
     workspaceId: 'work',
@@ -607,10 +667,13 @@ async function demo() {
 
 test('manual RPC works with automation off, updates the card, and refuses stale or duplicate requests', async () => {
   const calls: string[][] = []
-  await start(mockHost({ results, settings: { autoWakeCoordinator: false } }), async (_, args) => {
-    calls.push(args)
-    return ps
-  })
+  await start(
+    mockHost({ results: localResults, settings: { autoWakeCoordinator: false } }),
+    async (_, args) => {
+      calls.push(args)
+      return reply(args)
+    }
+  )
   await demo()
   assert.equal((await snapshot()).workers[0].wake?.status.kind, 'auto_wake_disabled')
   assert.equal(calls.length, 0)
@@ -623,40 +686,107 @@ test('manual RPC works with automation off, updates the card, and refuses stale 
   assert.equal((await worker.request('worker.wake', input)).kind, 'cooldown')
   await tool({ ok: true })
   assert.equal((await worker.request('worker.wake', input)).kind, 'stale')
-  assert.equal(calls.length, 2)
-  assert.equal(calls[1][calls[1].indexOf('--from') + 1], 'plugin:dispatch-watchtower')
-  assert.equal(calls[1][calls[1].indexOf('--type') + 1], 'handoff')
+  assert.deepEqual(
+    calls.map((a) => a[1]),
+    ['ps', 'worker-list', 'worker-show', 'send']
+  )
+  const handoff = calls[3]
+  assert.equal(handoff[handoff.indexOf('--from') + 1], 'plugin:dispatch-watchtower')
+  assert.equal(handoff[handoff.indexOf('--type') + 1], 'handoff')
+  assert.equal(handoff[handoff.indexOf('--chat') + 1], 'chat-demo')
+  assert.match(handoff.at(-1)!, /worker-show --dispatch ctx_demo/)
   assert.ok(!JSON.stringify(calls).includes('discard'))
 })
 
-test('only new alert levels wake automatically, and resolution clears the incident budget', async () => {
-  const sent: string[] = []
-  await start(mockHost({ results }), async (_, args) => {
-    if (args[0] === 'worktree') return ps
-    sent.push(args[args.indexOf('--subject') + 1])
-    return ''
+test('auto wake defaults off even for a supervised dispatch', async () => {
+  const calls: string[][] = []
+  await start(mockHost({ results: localResults }), async (_, args) => {
+    calls.push(args)
+    return reply(args)
   })
   await demo()
-  await worker.request('tower.clearResolved')
+  assert.equal((await afterWake())?.status.kind, 'auto_wake_disabled')
+  await tool({ exitCode: 1 })
+  await tool({ exitCode: 1 })
+  assert.equal((await afterWake())?.status.kind, 'auto_wake_disabled')
+  assert.deepEqual(calls, [])
+})
+
+test('a workspace creation event without a verified host cannot initiate discovery', async () => {
+  const calls: string[][] = []
+  await start(mockHost({ results, settings: { autoWakeCoordinator: true } }), async (_, args) => {
+    calls.push(args)
+    return reply(args)
+  })
+  await demo()
+  assert.equal((await afterWake())?.status.kind, 'unmatched_workspace')
+  assert.deepEqual(calls, [])
+})
+
+test('only new levels ping, and recovery resets the budget without bypassing cooldown', async () => {
+  const sent: string[] = []
+  await start(supervised(), async (_, args) => {
+    if (args[1] === 'send') sent.push(args[args.indexOf('--subject') + 1])
+    return reply(args)
+  })
+  await demo()
+  assert.equal((await afterWake())?.count, 1)
   await tool({ exitCode: 1 })
   await tool({ exitCode: 1 })
   await tool({ exitCode: 1 })
-  assert.equal((await snapshot()).workers[0].wake?.count, 2)
+  assert.equal((await afterWake())?.count, 2)
   assert.deepEqual(sent, ['[Watchtower L1] Quick look: demo', '[Watchtower L2] Bonk it: demo'])
   await tool({ ok: true })
   assert.equal((await snapshot()).workers[0].wake, undefined)
   await tool({ exitCode: 1 })
   await tool({ exitCode: 1 })
-  await worker.request('tower.clearResolved')
-  assert.equal((await snapshot()).workers[0].wake?.count, 1)
+  const flicker = await afterWake()
+  assert.equal(flicker?.count, 0)
+  assert.equal(flicker?.status.kind, 'cooldown')
+  await tool({ exitCode: 1 })
+  await tool({ exitCode: 1 })
+  assert.equal((await afterWake())?.status.kind, 'cooldown')
+  assert.equal(sent.length, 2)
+
+  await status({ sessionId: 'next' })
+  await tool({ exitCode: 1 })
+  await tool({ exitCode: 1 })
+  assert.equal((await afterWake())?.count, 1)
   assert.equal(sent.length, 3)
+  await status({ sessionId: 'next', terminalId: 'replacement' })
+  await tool({ exitCode: 1 }, 'replacement')
+  await tool({ exitCode: 1 }, 'replacement')
+  assert.equal((await afterWake())?.count, 1)
+  assert.equal(sent.length, 4)
+})
+
+test('manual cooldown survives recovery and a restart on the same session', async () => {
+  const calls: string[] = []
+  const run = async (_file: string, args: string[]) => {
+    calls.push(args[1])
+    return reply(args)
+  }
+  const host = await start(mockHost({ results: localResults }), run)
+  await demo()
+  const input = { key: 'term', sessionId: 'session-demo', level: 'L1' } as const
+  assert.equal((await worker.request('worker.wake', input)).kind, 'sent')
+  await tool({ ok: true })
+  await worker.deactivate()
+  await start(host, run)
+  await status()
+  await tool({ exitCode: 1 })
+  await tool({ exitCode: 1 })
+  assert.equal((await worker.request('worker.wake', input)).kind, 'cooldown')
+  assert.equal(calls.filter((c) => c === 'send').length, 1)
 })
 
 test('quota RPC reuses the cached probe until explicitly refreshed', async () => {
   let calls = 0
   await start(mockHost({ results }), async () => {
     calls++
-    return JSON.stringify({ channels: [{ agent: 'codex', ok: true, windows: [] }] })
+    return JSON.stringify({
+      channels: [{ agent: 'codex', ok: true, windows: [{ name: 'week', leftPercent: 43 }] }]
+    })
   })
   assert.equal((await worker.request('quota.get')).state, 'ok')
   await worker.request('quota.get')
@@ -670,7 +800,7 @@ test('a late discovery cannot send or resurrect a resolved incident', async () =
     finish = resolve
   })
   const calls: string[] = []
-  await start(mockHost({ results }), async (_, args) => {
+  await start(supervised(), async (_, args) => {
     calls.push(args[0])
     return discovery
   })
@@ -689,7 +819,7 @@ test('a prompt cancels a pending ping and settles only the preceding alert', asy
     finish = resolve
   })
   const calls: string[] = []
-  await start(mockHost({ results }), async (_, args) => {
+  await start(supervised(), async (_, args) => {
     calls.push(args[0])
     return discovery
   })
@@ -709,10 +839,16 @@ test('a prompt cancels a pending ping and settles only the preceding alert', asy
 
 test('a manual request never contacts a bot home even with an owner-shaped prompt', async () => {
   const calls: string[] = []
-  await start(mockHost({ results, settings: { autoWakeCoordinator: false } }), async (_, args) => {
-    calls.push(args[0])
-    return ps.replace('under bot', 'home of bot') + '\n  last asked: under bot other'
-  })
+  await start(
+    mockHost({ results: localResults, settings: { autoWakeCoordinator: false } }),
+    async (_, args) => {
+      calls.push(args[0])
+      return JSON.stringify({
+        ok: true,
+        result: { worktrees: [{ ...tree, botHome: true, preview: 'under bot other' }] }
+      })
+    }
+  )
   await demo()
   const input = { key: 'term', sessionId: 'session-demo', level: 'L1' } as const
   assert.deepEqual(await worker.request('worker.wake', input), { kind: 'home_of_bot' })
@@ -723,39 +859,17 @@ test('a manual request never contacts a bot home even with an owner-shaped promp
 test('restarting during a pane-only alert does not replay it or spend another automatic wake', async () => {
   const sent: string[] = []
   const run = async (_file: string, args: string[]) => {
-    if (args[0] === 'worktree') return ps
-    sent.push(args[args.indexOf('--subject') + 1])
-    return ''
+    if (args[1] === 'send') sent.push(args[args.indexOf('--subject') + 1])
+    return reply(args)
   }
-  const host = await start(
-    mockHost({
-      results: {
-        ...results,
-        'workspace.list': {
-          workspaces: [
-            {
-              id: 'work',
-              name: 'demo',
-              path: '/projects/demo',
-              branch: 'fix',
-              kind: 'worktree',
-              hostId: 'local'
-            }
-          ],
-          truncated: false
-        }
-      }
-    }),
-    run
-  )
+  const host = await start(supervised(), run)
   const chat = {
     terminalId: undefined,
     paneKey: 'structured-agent-session-demo',
     mainAgent: { state: 'working' as const, stateStartedAt: Date.now() - 1_300_000 }
   }
   await status(chat)
-  await worker.request('tower.clearResolved')
-  await snapshot()
+  await afterWake()
   assert.equal(sent.length, 1)
   await worker.deactivate()
   await start(host, run)

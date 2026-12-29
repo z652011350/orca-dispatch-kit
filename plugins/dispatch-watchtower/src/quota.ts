@@ -1,5 +1,5 @@
 import { execute, isFile, quotaPaths } from './local-process.mjs'
-import type { Quota } from './protocol'
+import { quotaTtl, type Quota } from './protocol'
 
 type Provider = Quota['providers'][number]
 
@@ -42,7 +42,11 @@ export function parseQuota(raw: string, now: number): Quota {
       entry = { name, ok: true, windows: [] }
       providers.push(entry)
     }
-    if (channel.ok !== true || (name !== 'Pi' && !Array.isArray(channel.windows))) entry.ok = false
+    if (
+      channel.ok !== true ||
+      (name !== 'Pi' && (!Array.isArray(channel.windows) || !channel.windows.length))
+    )
+      entry.ok = false
     if (Array.isArray(channel.windows)) {
       for (const w of channel.windows) {
         const left = w?.leftPercent
@@ -68,7 +72,7 @@ export function quotaProbe(run = execute, exists = isFile, now = Date.now) {
       if (!script) return { checkedAt: now(), state: 'unavailable', providers: [] }
       const raw = await run('python3', [script, '--json'], {
         shell: false,
-        timeout: 12_000,
+        timeout: 30_000,
         maxBuffer: 256 * 1024
       })
       return parseQuota(raw, now())
@@ -81,7 +85,7 @@ export function quotaProbe(run = execute, exists = isFile, now = Date.now) {
     if (!force && cache && now() < expires) return cache
     pending = check().then((result) => {
       cache = result
-      expires = now() + 300_000
+      expires = now() + quotaTtl(result.state)
       pending = undefined
       return result
     })
