@@ -1,7 +1,7 @@
 # Dispatch Watchtower
 
-Control Tower shows live Orca worker health, read-only session metadata and
-the local model routing table. In **Auto**, opening the panel reports Orca's
+Control Tower **0.3.0** checks session activity before escalating silence,
+pings the owning coordinator and shows remaining quota above the model routes. In **Auto**, opening the panel reports Orca's
 language to the worker. Chinese locales select Simplified Chinese and all other
 locales select English. The worker remembers the last reported locale between
 restarts and uses English before the first report. **中 / EN** sets an explicit
@@ -12,10 +12,54 @@ relative times always follow Orca.
 The Live total counts each active worker once. Select a stage to filter the
 cards and select it again to see all workers. The status bar omits zero alert
 counts. Its tooltip shows the full breakdown. Each incident stays on its worker
-until recovery or retirement, then moves to **Resolved History** at its last
+until recovery or retirement, then moves to **Settled alerts** at its last
 level. Clearing history leaves active alerts alone. Sessions filters up to
 50 recent local sessions by title, agent, branch or ID. See the
-[feasibility probe](docs/PROBE.md) for producer coverage and evidence.
+[original feasibility probe](docs/PROBE.md) for producer coverage and evidence.
+
+## Alerts and coordinator pings
+
+| Stage | Default trigger | What to check |
+| --- | --- | --- |
+| On track / 顺畅干活 | Working below both thresholds | No intervention needed. |
+| L1 Quick look / 简单看看 | Two consecutive tool failures or 10 quiet minutes | Check live progress and isolate the first failure. |
+| L2 Bonk it / 他有问题，锤他 | Four failures or 20 quiet minutes | If stuck, consider a read-only S4 review by another model family. |
+| L3 Take the wheel / 犯病了，赶紧接管下 | Waiting, blocked or a structured HTTP 429 or 503 | Check the human prompt or service before deciding. |
+
+`failureThreshold` and `idleMinutes` set L1. L2 doubles each. Before a new
+idle alert or escalation, the worker checks the latest 50 local sessions
+and the workspace's agent list. A newer matching timestamp moves the idle
+deadline. Missing history leaves the observed deadline in effect. A long
+chat task may still be running. Silence alone never authorizes an interruption.
+Only new L3 alerts can trigger desktop notifications (`notifyOwner`, off by default).
+
+`autoWakeCoordinator` defaults to **true**. On entering L1 or escalating to L2,
+the trusted worker looks up local ownership via `orca worktree ps --since 7d`
+(60-second cache). It matches the exact path first, then a unique workspace
+name and project when known. Only a valid **under bot** owner can receive a
+local `orca orchestration send --type question`. Bot homes, ambiguous matches
+and missing owners are skipped. The CLI comes from `ORCA_CLI_COMMAND` or
+`orca`. Both commands run without a shell with a 15-second timeout.
+
+The alert shows delivery, skips and errors. **Ping coordinator** and
+**Bonk via coordinator** work even with automation off. Both automatic and
+manual pings observe `wakeCooldownMinutes` (default 15, range 1–180) for
+the same worker and level. Each incident allows two automatic attempts,
+including uncertain timeouts. Recovery clears the incident. The message
+contains workspace, branch, short worker ID, reason, duration and guidance.
+It excludes titles, tool output and transcripts. A ping may start work in
+the coordinator's chat. Watchtower never runs the suggested review itself.
+
+## Quota
+
+**Routing** shows remaining percentages, local Pi readiness and the last
+check time. **Refresh** bypasses the five-minute cache. **Live** shows one
+warning only for a window below 15% or a probe error. A missing helper is
+reported in Routing. The worker runs `python3 check_quota.py --json` without
+a shell (12-second timeout), first looking in this repository's
+`skills/orca-model-routing/scripts/`, then under `~/.agents/skills/orca-model-routing/scripts/`.
+The check uses no model inference or remote Pi probe. Only known provider
+names, window metadata, percentages and check status reach the panel.
 
 ## Editing model routes
 
@@ -47,21 +91,11 @@ requires `enabled`, a nonempty distinct `tiers` array from T0–T4, `primary`,
 or the empty string) and `effort` (low, medium, high, xhigh, ultra or max).
 Keep the file under 128 KiB and free of credentials.
 
-## Reading an alert
+## Activity signals
 
-| Level | Default trigger | Suggested action |
-| --- | --- | --- |
-| L1 | Two explicit tool failures in a row or five quiet minutes while working | Check progress and isolate the first failure. |
-| L2 | Four failures or ten quiet minutes | If still stuck, ask a different model family for a read-only S4 review. |
-| L3 | A blocked or waiting agent, or a structured HTTP 429 or 503 | Check the human prompt or service availability before deciding. |
-
-Settings control the L1 count and minutes. L2 uses twice each value.
-Desktop notifications are off by default and apply only to new L3 alerts.
-A long build can be quiet. A tool streak does not identify repeated commands
-or prove failed review rounds. The [routing playbook](../../skills/orca-model-routing/SKILL.md)
-leaves those judgments and any intervention with the coordinator and owner.
-
-A numeric exit code, an explicit error, or a success flag supplies the outcome.
+The [routing playbook](../../skills/orca-model-routing/SKILL.md) explains
+when to seek a second opinion. A streak cannot prove the same command
+failed twice. A numeric exit code, explicit error or success flag supplies the outcome.
 An unclassified completion counts as activity and leaves the last known
 failure count alone. A positive result resets the count. Channel faults
 never count as code failures. Hooks without a terminal ID are ignored because
@@ -71,11 +105,14 @@ before appearing again. Native chat-mode delivery depends on the producer.
 
 ## Access and local data
 
-Monitoring uses only Orca host calls. Startup scans up to 20 candidate
+The plugin keeps the same six host grants of `workspace:read`, `agent:read`,
+`history:read`, `notifications:show`, `storage:own` and `settings:own`.
+The trusted Node process also has local OS access for the CLI, Python,
+clipboard and routing files. Startup scans up to 20 candidate
 workspaces, then subscriptions and a deadline timer drive updates. A partial
 scan is marked. Plugin storage keeps at most 100 active records and 25 resolved
-alerts with identifiers, times, states, counters and workspace labels. It omits tool
-payloads, agent titles and session history. The Sessions tab reads metadata on
+alerts with identifiers, times, states, counters, wake status and workspace
+labels. It omits tool payloads, agent titles and session history. The Sessions tab reads metadata on
 demand. Titles can contain prompt excerpts. No transcript or resume action is
 available here.
 
@@ -86,8 +123,8 @@ No provider connection settings are needed. Plugin storage mirrors slot IDs,
 enabled flags, tiers and agents. **Copy summary** includes the chosen models
 and omits notes. Check the destination before sharing a summary.
 
-**Workers** copies an active dispatch listing command. Use the listing to find
-the dispatch ID. **Session query** copies a command for the routing helper
+**Copy task list** copies an active dispatch listing command. Use the listing to find
+the dispatch ID. **Copy check cmd** copies a command for the routing helper
 from the repository root, falling back to a search when there is no safe
 session ID. Running the helper's `ask` command yourself can send session
 context to a model. Check its destination and the session ID first.

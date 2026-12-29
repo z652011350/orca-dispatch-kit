@@ -13,7 +13,7 @@ export function limits(settings: Record<string, JsonValue>): Limits {
   }
   return {
     failures: integer(settings.failureThreshold, 20, 2),
-    idleMs: integer(settings.idleMinutes, 1440, 5) * 60_000
+    idleMs: integer(settings.idleMinutes, 1440, 10) * 60_000
   }
 }
 
@@ -72,6 +72,7 @@ export function statusChanged(store: Store, event: Status) {
       terminal.sessionId ??= pane.sessionId
       terminal.workspaceListId ??= pane.workspaceListId
       terminal.lastActivity = Math.max(terminal.lastActivity, pane.lastActivity)
+      terminal.wake ??= pane.wake
     }
     workers.splice(workers.indexOf(pane), 1)
   }
@@ -86,7 +87,9 @@ export function statusChanged(store: Store, event: Status) {
   const newTerminal = event.terminalId && worker.terminalId && worker.terminalId !== event.terminalId
   const newSession = event.sessionId && worker.sessionId && worker.sessionId !== event.sessionId
   if (newTerminal) Object.assign(worker, fresh(started))
-  if (newSession || (worker.state !== 'working' && event.state === 'working')) {
+  if (newTerminal || newSession || (worker.state !== 'working' && event.state === 'working')) {
+    delete worker.wake
+    delete worker.failureSince
     worker.failures = 0
     worker.outage = false
     worker.level = 'working'
@@ -113,11 +116,13 @@ export function toolFinished(store: Store, event: Tool, now: number) {
     store.workers.push(worker)
   }
   worker.workspaceId = event.workspaceId ?? worker.workspaceId
-  worker.lastActivity = now
+  worker.lastActivity = Math.max(worker.lastActivity, now)
   const result = outcome(event.output)
   if (result === 'unknown') return
   worker.outage = result === 'outage'
   worker.failures = result === 'failure' ? worker.failures + 1 : 0
+  if (worker.failures) worker.failureSince ??= now
+  else delete worker.failureSince
 }
 
 export function assess(

@@ -28,11 +28,14 @@ import {
   type PanelContext,
   type Tone
 } from 'orca'
-import { messages, resolveLocale, triggerText, type Words } from './i18n'
+import { messages, resolveLocale, triggerText, wakeText, type Words } from './i18n'
 import { loadRouting, Routing } from './routing-panel'
-import type { Diagnostic, Inventory, Level, Locale, Snapshot, WorkerView } from './protocol'
+import type { Diagnostic, Inventory, Level, Locale, Quota, Snapshot, WorkerView } from './protocol'
 
 const tower = atom<Snapshot | null>(null)
+const quota = atom<Quota | null>(null)
+const checking = atom(false)
+const wakeError = atom<{ key: string; kind: 'error' | 'stale' } | null>(null)
 const loadError = atom(false)
 const language = atom<Locale>(resolveLocale('auto', env.locale))
 const languageError = atom(false)
@@ -97,9 +100,22 @@ async function loadSessions() {
   }
 }
 
+async function loadQuota(force = false) {
+  if (read(checking)) return
+  set(checking, true)
+  try {
+    set(quota, force ? await plugin.request('quota.refresh') : await plugin.request('quota.get'))
+  } catch {
+    set(quota, { state: 'error', checkedAt: Date.now(), providers: [] })
+  } finally {
+    set(checking, false)
+  }
+}
+
 function selectTab(value: string) {
   set(tab, value)
   if (value === 'sessions') return loadSessions()
+  void loadQuota()
   if (value === 'routing') return loadRouting()
 }
 
@@ -108,6 +124,7 @@ export function setup(ctx: PanelContext) {
     plugin.on('tower.changed', (data) => {
       set(loadError, false)
       set(tower, data)
+      if (read(tab) !== 'sessions' && Date.now() - (read(quota)?.checkedAt ?? 0) >= 300_000) void loadQuota()
     }),
     settings.onDidChange(({ key }) => {
       if (key === 'language') void syncLanguage()
@@ -115,6 +132,7 @@ export function setup(ctx: PanelContext) {
   )
   void syncLanguage()
   void refresh()
+  if (read(tab) !== 'sessions') void loadQuota()
   if (read(tab) === 'sessions') void loadSessions()
   if (read(tab) === 'routing') void loadRouting()
 }
@@ -146,11 +164,97 @@ async function copy(key: string, request: Diagnostic) {
   }
 }
 
+function QuotaCard({ t }: { t: Words }) {
+  const data = read(quota)
+  return (
+    <Box gap="xs" padding="sm" border radius="md" background="card" minWidth={0}>
+      <Row align="center" justify="between" wrap>
+        <Text weight="semibold">{t.quota}</Text>
+        <Button
+          size="xs"
+          variant="ghost"
+          icon="refresh"
+          disabled={read(checking)}
+          onPress={() => loadQuota(true)}
+        >
+          {t.quotaRefresh}
+        </Button>
+      </Row>
+      {read(checking) && <Spinner label={t.quota} />}
+      {data?.providers.map((p) => (
+        <Row key={p.name} wrap gap="xs" align="center">
+          <Text size="xs" weight="medium">
+            {p.name}
+          </Text>
+          {!p.ok && <Badge tone="warning">{t.quotaFailed}</Badge>}
+          {p.ok && !p.windows.length && (
+            <Text size="xs" muted>
+              {p.name === 'Pi' ? t.quotaReady : t.quotaEmpty}
+            </Text>
+          )}
+          {p.windows.map(({ left, span, group }, index) => {
+            const duration =
+              span === 'week'
+                ? t.week
+                : span
+                  ? span.slice(0, -1) + t.units[span.slice(-1) as keyof Words['units']]
+                  : t.window(index + 1)
+            return (
+              <Badge key={String(index)} tone={left < 15 ? 'warning' : 'neutral'}>
+                {(group ? group + ' · ' : '') + duration + ' ' + left + '%'}
+              </Badge>
+            )
+          })}
+        </Row>
+      ))}
+      {data?.state === 'unavailable' && (
+        <Text size="xs" muted>
+          {t.quotaMissing}
+        </Text>
+      )}
+      {data?.state === 'error' && !data.providers.some((p) => !p.ok) && (
+        <Text size="xs" tone="warning">
+          {t.quotaFailed}
+        </Text>
+      )}
+      {data && (
+        <Row align="center" gap="xs">
+          <Text size="xs" muted>
+            {t.quotaTime}
+          </Text>
+          <Time at={data.checkedAt} />
+        </Row>
+      )}
+    </Box>
+  )
+}
+
+async function ping(w: WorkerView, key: string) {
+  if (w.level !== 'L1' && w.level !== 'L2') return
+  set(wakeError, null)
+  try {
+    const status = await plugin.request(
+      'worker.wake',
+      {
+        key: w.terminalId || w.paneKey || '',
+        sessionId: w.sessionId,
+        level: w.level
+      },
+      { timeoutMs: 35_000 }
+    )
+    if (status.kind === 'stale') set(wakeError, { key, kind: 'stale' })
+  } catch {
+    set(wakeError, { key, kind: 'error' })
+  }
+}
+
 function WorkerCard({ worker: w, limits }: { worker: WorkerView; limits: Snapshot['limits'] }) {
   const t = words()
   const key = w.sessionId || w.terminalId || w.paneKey || ''
   const level = w.level
   const result = read(feedback)
+  const issue = read(wakeError)
+  const wakeLine = issue?.key === key ? t.wakeStatus[issue.kind] : w.wake && wakeText(t, w.wake)
   return (
     <Box gap="sm" padding="sm" border radius="md" background="card" minWidth={0}>
       <Box direction="row" align="center" gap="sm">
@@ -173,7 +277,7 @@ function WorkerCard({ worker: w, limits }: { worker: WorkerView; limits: Snapsho
         {level === 'working' && <Badge tone="success">{t.stage.working}</Badge>}
       </Row>
       {level !== 'working' && (
-        <Callout tone={tone[level]} title={level + ' ' + t.stage[level] + ' · ' + t.current}>
+        <Callout tone={tone[level]} title={level + ' ' + t.stage[level] + ' · ' + t.current[level]}>
           <Stack gap="xs">
             <Text weight="medium">{triggerText(t, w, limits)}</Text>
             {level !== 'L3' && (
@@ -182,7 +286,22 @@ function WorkerCard({ worker: w, limits }: { worker: WorkerView; limits: Snapsho
               </Text>
             )}
             <Text size="sm">{t.guidance[level]}</Text>
+            {level !== 'L3' && wakeLine && (
+              <Text size="xs" muted>
+                {wakeLine}
+              </Text>
+            )}
             <Row wrap gap="xs">
+              {level !== 'L3' && (
+                <Button
+                  size="xs"
+                  icon="bell"
+                  disabled={w.wake?.status.kind === 'pending'}
+                  onPress={() => ping(w, key)}
+                >
+                  {t.wake[level]}
+                </Button>
+              )}
               <Button
                 size="xs"
                 icon="copy"
@@ -266,10 +385,17 @@ function filterStage(level: Level | null) {
 
 function Live({ data }: { data: Snapshot }) {
   const t = words()
+  const usage = read(quota)
+  const warning = usage?.providers.some((p) => p.windows.some((w) => w.left < 15))
+    ? t.quotaLow
+    : usage?.state === 'error'
+      ? t.quotaError
+      : ''
   const filter = read(stage)
   const matches = data.workers.filter((w) => !filter || w.level === filter)
   return (
     <Stack gap="sm">
+      {warning && <Callout tone="warning">{warning}</Callout>}
       {data.warning && <Callout tone="warning">{t.warnings[data.warning]}</Callout>}
       <Row align="center" justify="between" wrap>
         <Heading level={2}>{t.total(data.workers.length)}</Heading>
@@ -282,7 +408,7 @@ function Live({ data }: { data: Snapshot }) {
       <Text size="xs" muted>
         {t.formula}
       </Text>
-      <Box columns={4} gap="xs">
+      <Box columns={2} gap="xs">
         {stages.map((level) => (
           <Box
             key={level}
@@ -415,6 +541,7 @@ export default function Panel() {
           <Sessions t={t} />
         </Tab>
         <Tab value="routing" label={t.routing} icon="branch">
+          <QuotaCard t={t} />
           <Routing t={t} />
         </Tab>
       </Tabs>

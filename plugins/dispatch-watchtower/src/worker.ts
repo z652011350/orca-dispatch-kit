@@ -4,7 +4,11 @@ import { messages, resolveLocale, statusBar } from './i18n'
 import { diagnostic } from './diagnostics'
 import { writeClipboard } from './clipboard.mjs'
 import { registerRouting } from './routing'
-import type { Locale, Resolved, Snapshot, Store, Worker, WorkerView } from './protocol'
+import { refreshActivity } from './liveness'
+import { execute } from './local-process.mjs'
+import { quotaProbe } from './quota'
+import { wakeBridge, type Workspace } from './wakeup'
+import type { Locale, Resolved, Snapshot, Store, WakeLevel, WakeStatus, Worker, WorkerView } from './protocol'
 
 const KEY = 'tower.v1'
 const MAX_WORKERS = 100
@@ -20,7 +24,7 @@ function tag(id: string) {
   return (uuid?.[0] ?? id.replace(/^.*[:/]/, '').replace(CHAT, '')).replace(/[^a-zA-Z0-9]/g, '').slice(0, 6)
 }
 
-function restore(data: JsonValue | null): Store {
+function restore(data: JsonValue | null, dormant: Map<string, Worker>): Store {
   const value = data as
     | (Partial<Store> & {
         alerts?: { worker: string; sessionId: string | null; level: Resolved['level']; at: number }[]
@@ -30,16 +34,20 @@ function restore(data: JsonValue | null): Store {
   // Pane-only IDs have no authoritative startup inventory. Wait for a fresh status
   // before counting them again, without manufacturing a recovery for a closed pane.
   const previous = value.workers.filter((w) => w && identity(w))
-  const workers = previous
+  const valid = previous
     .filter(
       (w) =>
-        w.terminalId &&
         Number.isFinite(w.lastActivity) &&
         Number.isInteger(w.failures) &&
         ['working', 'waiting', 'blocked'].includes(w.state) &&
         Object.hasOwn(rank, w.level)
     )
     .slice(0, MAX_WORKERS)
+  for (const w of valid) {
+    if (w.wake?.status.kind === 'pending') w.wake.status = { kind: 'error' }
+    if (!w.terminalId && w.paneKey && w.wake) dormant.set(w.paneKey, w)
+  }
+  const workers = valid.filter((w) => w.terminalId)
   const recovered = (row: Resolved) =>
     row && ['L1', 'L2', 'L3'].includes(row.level) && Number.isFinite(row.at)
   // v0.1 recorded escalations, including still-active ones. Never import those as recoveries.
@@ -97,12 +105,15 @@ export function deactivate() {
   return shutdown?.()
 }
 
-export default async function activate(orca: OrcaWorkerApi) {
-  const names = new Map<string, string>()
+export default async function activate(orca: OrcaWorkerApi, run = execute) {
+  const spaces = new Map<string, Workspace>()
+  const wake = wakeBridge(run)
+  const quota = quotaProbe(run)
   // Titles may contain prompts. Retain them in memory only, never in resolved rows.
   const titles = new Map<string, string>()
   const agents = new Map<string, string>()
-  const store = restore(await orca.storage.get(KEY))
+  const dormant = new Map<string, Worker>()
+  const store = restore(await orca.storage.get(KEY), dormant)
   let settings = await orca.settings.get()
   let native: Locale = (await orca.storage.get('tower.locale')) === 'zh-CN' ? 'zh-CN' : 'en'
   const locale = (): Locale => resolveLocale(settings.language, native)
@@ -113,11 +124,21 @@ export default async function activate(orca: OrcaWorkerApi) {
   let snapshot: Snapshot
   let queue = Promise.resolve()
 
+  function persist() {
+    const workers = [...store.workers, ...dormant.values()].slice(0, MAX_WORKERS)
+    return orca.storage.set(KEY, { workers, resolved: store.resolved })
+  }
+
+  function workspace(w: Worker) {
+    return spaces.get(w.workspaceListId ?? '') || spaces.get(w.workspaceId ?? '')
+  }
+
   function label(w: Worker) {
+    const space = workspace(w)
     const chat = w.paneKey?.startsWith(CHAT) || w.terminalId?.startsWith(CHAT)
     const agent = agents.get(identity(w))
     return {
-      name: names.get(w.workspaceListId ?? '') || names.get(w.workspaceId ?? '') || '',
+      name: space ? workspaceLabel(space.name || space.path, space.branch) : '',
       tag: tag(w.sessionId || (chat && w.paneKey) || identity(w)),
       runtime: chat ? 'chat' : agent && /^[\w.-]{1,18}$/.test(agent) ? agent : 'terminal'
     }
@@ -128,9 +149,9 @@ export default async function activate(orca: OrcaWorkerApi) {
     const { workspaces, truncated, statusTruncated } = await orca.host.call('workspace.list', {
       includeStatus: true
     })
-    for (const w of workspaces) names.set(w.id, workspaceLabel(w.name || w.path, w.branch))
+    for (const w of workspaces) spaces.set(w.id, w)
     if (!truncated) {
-      store.workers = store.workers.filter((w) => !w.workspaceListId || names.has(w.workspaceListId))
+      store.workers = store.workers.filter((w) => !w.workspaceListId || spaces.has(w.workspaceListId))
     }
     const targets = workspaces.filter(
       ({ id, status }) =>
@@ -168,6 +189,56 @@ export default async function activate(orca: OrcaWorkerApi) {
     }
   }
 
+  // Never await a child process in the event queue. Recovery, a new session
+  // or escalation can invalidate a pending lookup before it sends.
+  function startWake(w: Worker, level: WakeLevel, manual: boolean) {
+    const pending: WakeStatus = { kind: 'pending' }
+    const ledger = (w.wake ??= { count: 0, last: {}, status: pending })
+    ledger.status = pending
+    const space = workspace(w)
+    const current = () =>
+      !stopped &&
+      store.workers.includes(w) &&
+      w.level === level &&
+      w.wake === ledger &&
+      ledger.status === pending &&
+      workspace(w) === space &&
+      (manual || settings.autoWakeCoordinator !== false)
+    // Persist reservations in write order before dispatching. If the host
+    // stops during delivery, restart must still honor the cap and cooldown.
+    function reserve() {
+      const saved = queue.then(async () => {
+        if (current()) await persist()
+      })
+      queue = saved.catch(() => {})
+      return saved
+    }
+    const failures = assess(w, Date.now(), limits(settings)).trigger === 'failures'
+    return wake(
+      {
+        workspace: space,
+        level,
+        locale: locale(),
+        tag: label(w).tag,
+        failures: w.failures,
+        trigger: failures ? 'failures' : 'idle',
+        since: failures ? (w.failureSince ?? w.lastActivity) : w.lastActivity,
+        manual,
+        enabled: settings.autoWakeCoordinator !== false,
+        cooldownMinutes: settings.wakeCooldownMinutes
+      },
+      ledger,
+      current,
+      reserve
+    ).then(async (status) => {
+      if (stopped || w.wake !== ledger || ledger.status !== pending) return { kind: 'stale' } as const
+      await enqueue(() => {
+        if (w.wake === ledger && ledger.status === pending) ledger.status = status
+      })
+      return status
+    })
+  }
+
   async function publish(previous: { worker: Worker; info: ReturnType<typeof label> }[]) {
     clearTimeout(timer)
     const now = Date.now()
@@ -182,12 +253,20 @@ export default async function activate(orca: OrcaWorkerApi) {
       store.workers.length = MAX_WORKERS
       warning = 'capped'
     }
+    const candidates = store.workers.filter((w) => {
+      const { level, trigger } = assess(w, now, limit)
+      return trigger === 'idle' && rank[level] > rank[w.level]
+    })
+    await refreshActivity(orca, candidates)
     for (const worker of store.workers) {
       const result = assess(worker, now, limit)
       next = Math.min(next, result.next)
       counts[result.level]++
       if (result.level === 'L3' && worker.level !== 'L3') notify = true
+      const raised = rank[result.level] > rank[worker.level]
       worker.level = result.level
+      if (result.level === 'working') delete worker.wake
+      else if (result.level !== 'L3' && raised && !stopped) void startWake(worker, result.level, false)
       const info = label(worker)
       const title = titles.get(identity(worker))
       if (
@@ -199,7 +278,18 @@ export default async function activate(orca: OrcaWorkerApi) {
         !title.includes(CHAT)
       )
         info.name = title
-      workers.push({ ...worker, ...info, trigger: result.trigger })
+      const view = { ...structuredClone(worker), ...info, trigger: result.trigger }
+      if (result.level === 'L1' || result.level === 'L2') {
+        // An alert restored from a pre-bridge version must not cause a replay.
+        if (!view.wake || view.wake.status.kind === 'auto_wake_disabled') {
+          view.wake = {
+            count: view.wake?.count ?? 0,
+            last: view.wake?.last ?? {},
+            status: { kind: settings.autoWakeCoordinator === false ? 'auto_wake_disabled' : 'not_sent' }
+          }
+        }
+      }
+      workers.push(view)
     }
     // Escalation and de-escalation within one ongoing incident are not recoveries.
     for (const { worker, info } of previous) {
@@ -209,7 +299,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     }
     store.resolved.length = Math.min(MAX_ALERTS, store.resolved.length)
     if (Number.isFinite(next) && !stopped) {
-      timer = setTimeout(() => void enqueue(() => {}), Math.max(1, next - now))
+      timer = setTimeout(() => void enqueue(() => {}), Math.max(1, next - Date.now()))
       const handle = timer as unknown as { unref?: () => void }
       handle.unref?.()
     }
@@ -231,7 +321,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     }
     let saveError = false
     try {
-      await orca.storage.set(KEY, store)
+      await persist()
     } catch {
       saveError = true
     }
@@ -262,8 +352,25 @@ export default async function activate(orca: OrcaWorkerApi) {
 
   orca.events.on('agent.status.changed', (event) =>
     enqueue(() => {
+      const prior = dormant.get(event.paneKey)
+      dormant.delete(event.paneKey)
       const accepted = statusChanged(store, event)
       if (!accepted) return
+      // Reattach the budget only after a fresh event identifies the same
+      // pane, session and uninterrupted working interval.
+      const w = accepted.worker
+      if (
+        prior &&
+        !w.wake &&
+        w.state === 'working' &&
+        prior.state === 'working' &&
+        prior.sessionId === w.sessionId &&
+        prior.stateStartedAt === w.stateStartedAt
+      ) {
+        w.wake = prior.wake
+        w.level = prior.level
+        w.lastActivity = Math.max(w.lastActivity, prior.lastActivity)
+      }
       const id = identity(accepted.worker)
       if (accepted.replaced) {
         titles.delete(id)
@@ -281,16 +388,19 @@ export default async function activate(orca: OrcaWorkerApi) {
   })
   orca.events.on('workspace.created', (event) =>
     enqueue(() => {
-      const name = workspaceLabel(event.path, event.branch)
-      names.set(event.workspaceListId ?? event.workspaceId, name)
-      names.set(event.workspaceId, name)
+      const space = { path: event.path, branch: event.branch, name: workspaceLabel(event.path) }
+      spaces.set(event.workspaceListId ?? event.workspaceId, space)
+      spaces.set(event.workspaceId, space)
     })
   )
   orca.events.on('workspace.removed', (event) =>
     enqueue(() => {
       const id = event.workspaceListId ?? event.workspaceId
-      names.delete(id)
-      names.delete(event.workspaceId)
+      spaces.delete(id)
+      spaces.delete(event.workspaceId)
+      for (const [key, w] of dormant) {
+        if (w.workspaceId === event.workspaceId || w.workspaceListId === id) dormant.delete(key)
+      }
       store.workers = store.workers.filter(
         (w) => w.workspaceId !== event.workspaceId && w.workspaceListId !== id
       )
@@ -316,6 +426,18 @@ export default async function activate(orca: OrcaWorkerApi) {
   orca.panels.handle('tower.snapshot', async () => {
     await queue
     return snapshot
+  })
+  orca.panels.handle('quota.get', () => quota())
+  orca.panels.handle('quota.refresh', () => quota(true))
+  orca.panels.handle('worker.wake', async (input) => {
+    let result: Promise<WakeStatus> | undefined
+    await enqueue(() => {
+      const w = store.workers.find((row) => identity(row) === input?.key && row.sessionId === input.sessionId)
+      if (!w || w.level !== input.level || (w.level !== 'L1' && w.level !== 'L2')) return
+      if (w.wake?.status.kind === 'pending') result = Promise.resolve(w.wake.status)
+      else result = startWake(w, w.level, true)
+    })
+    return result ?? { kind: 'stale' as const }
   })
   orca.panels.handle('tower.clearResolved', async () => {
     await enqueue(() => {

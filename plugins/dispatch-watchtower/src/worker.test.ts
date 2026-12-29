@@ -1,5 +1,6 @@
 import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
-import type { JsonValue, PluginEvents } from 'orca/worker'
+import type { JsonValue, OrcaWorkerApi, PluginEvents } from 'orca/worker'
+import { refreshActivity } from './liveness'
 import { diagnostic } from './diagnostics'
 import { assess, limits } from './health'
 import { messages, resolveLocale, statusBar, triggerText } from './i18n'
@@ -7,13 +8,18 @@ import * as main from './worker'
 
 const results = {
   'workspace.list': { workspaces: [], truncated: false },
+  'agent.listSessions': { sessions: [], truncated: false },
+  'agents.list': { agents: [] },
   'statusBar.update': { ok: true },
   'notifications.show': { delivered: true }
 }
 let worker: TestWorker
 let mounted = false
-async function start(host = mockHost({ results })) {
-  worker = await mountWorker(main, { host })
+async function start(
+  host = mockHost({ results }),
+  run: typeof import('./local-process.mjs').execute = async () => ''
+) {
+  worker = await mountWorker({ ...main, default: (orca) => main.default(orca, run) }, { host })
   mounted = true
   return host
 }
@@ -64,7 +70,7 @@ test('consecutive failures cross L1 and L2 once each, success resets, done retir
   assert.equal(stalled.workers[0].level, 'L2')
   assert.equal(triggerText(messages.en, stalled.workers[0], stalled.limits), '4 consecutive tool failures')
   assert.equal(stalled.counts.L2, 1)
-  assert.ok(JSON.stringify(host.callsOf('statusBar.update')).includes('1 active · L2:1'))
+  assert.ok(JSON.stringify(host.callsOf('statusBar.update')).includes('1 task · L2:1'))
   assert.equal(host.callsOf('notifications.show').length, 0)
   assert.ok(!JSON.stringify(host.data().storage).includes('discard'))
   await tool({ exitCode: 0 })
@@ -83,16 +89,16 @@ test('consecutive failures cross L1 and L2 once each, success resets, done retir
 test('silence uses state start and the last tool activity, with exact future deadlines', async () => {
   await start()
   const now = Date.now()
-  await status({ mainAgent: { state: 'working', stateStartedAt: now - 305_000 } })
+  await status({ mainAgent: { state: 'working', stateStartedAt: now - 605_000 } })
   const first = await snapshot()
   assert.equal(first.counts.L1, 1)
-  assert.match(triggerText(messages.en, first.workers[0], first.limits, now), /5 min/)
+  assert.match(triggerText(messages.en, first.workers[0], first.limits, now), /10 min/)
   assert.equal(
     triggerText(messages['zh-CN'], first.workers[0], first.limits, now + 240000),
-    '静默 9 分钟（阈值 5 分钟）'
+    '静默 14 分钟（阈值 10 分钟）'
   )
   const next = assess(first.workers[0], now, limits({})).next
-  assert.equal(next, now + 295_000)
+  assert.equal(next, now + 595_000)
   assert.equal(assess(first.workers[0], next, limits({})).level, 'L2')
   await tool('unstructured response')
   assert.equal((await snapshot()).counts.working, 1)
@@ -291,34 +297,34 @@ test('localized status totals include healthy workers, omit zeros and sort by ur
   assert.equal(resolveLocale('en', 'zh-CN'), 'en')
   assert.equal(resolveLocale('auto', 'fr'), 'en')
   const counts = { working: 0, L1: 0, L2: 0, L3: 0 }
-  assert.equal(statusBar(counts, 'en').text, 'Idle')
-  assert.equal(statusBar(counts, 'zh-CN').text, '空闲')
+  assert.equal(statusBar(counts, 'en').text, 'All quiet')
+  assert.equal(statusBar(counts, 'zh-CN').text, '暂无任务')
   assert.equal(statusBar(counts, 'en').tone, 'neutral')
   counts.working = 2
-  assert.equal(statusBar(counts, 'en').text, '2 active · OK')
-  assert.equal(statusBar(counts, 'zh-CN').text, '运行 2 · 正常')
+  assert.equal(statusBar(counts, 'en').text, '2 on track')
+  assert.equal(statusBar(counts, 'zh-CN').text, '2 个任务顺畅干活')
   assert.equal(statusBar(counts, 'zh-CN').tone, 'success')
   counts.working = 1
   counts.L1 = 1
-  assert.equal(statusBar(counts, 'zh-CN').text, '2 活跃 · L1:1')
+  assert.equal(statusBar(counts, 'zh-CN').text, '2 个任务 · L1:1')
   assert.equal(statusBar(counts, 'en').tone, 'warning')
   counts.L3 = 1
-  assert.equal(statusBar(counts, 'en').text, '3 active · L3:1 · L1:1')
+  assert.equal(statusBar(counts, 'en').text, '3 tasks · L3:1 · L1:1')
   const bar = statusBar(counts, 'zh-CN')
   assert.equal(bar.tone, 'danger')
-  assert.match(bar.tooltip, /3 活跃 = 正常 1 \+ L1:1 \+ L2:0 \+ L3:1/)
-  assert.match(bar.tooltip, /协调者自查.*异构二诊.*人工决策/)
+  assert.match(bar.tooltip, /3 个任务 = 顺畅干活 1 \+ L1:1 \+ L2:0 \+ L3:1/)
+  assert.match(bar.tooltip, /简单看看.*他有问题，锤他.*犯病了，赶紧接管下/)
 })
 
 test('panel reports auto locale for the bar, notifications and restarts', async () => {
   const host = await start(mockHost({ results, settings: { notifyOwner: true, language: 'auto' } }))
   await worker.request('watchtower.setLocale', { locale: 'zh-CN' })
   await status({ state: 'blocked' })
-  assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /1 活跃 · L3:1/)
-  assert.match(JSON.stringify(host.callsOf('notifications.show')), /需要人工拍板/)
+  assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /1 个任务 · L3:1/)
+  assert.match(JSON.stringify(host.callsOf('notifications.show')), /犯病了，赶紧接管下 · 待接管/)
   await worker.deactivate()
   await start(host)
-  assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /1 活跃 · L3:1/)
+  assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /1 个任务 · L3:1/)
   assert.equal(host.callsOf('notifications.show').length, 1)
 })
 
@@ -337,8 +343,8 @@ test('workspace labels, UUID tags and severity order survive transitions and cle
   for (const [terminalId, age] of [
     ['old', 3000],
     ['recent', 1000],
-    ['l1', 360000],
-    ['l2', 700000]
+    ['l1', 660000],
+    ['l2', 1300000]
   ] as const) {
     await status({ terminalId, paneKey: terminalId, sessionId: terminalId, receivedAt: now - age })
   }
@@ -380,7 +386,7 @@ test('explicit language wins over native locale and stale v0.1 alerts stay out o
     })
   )
   await worker.request('watchtower.setLocale', { locale: 'en' })
-  assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /空闲/)
+  assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /暂无任务/)
   assert.deepEqual(
     (await snapshot()).resolved.map((r) => r.tag),
     ['former']
@@ -398,4 +404,237 @@ test('pane-only sessions require a fresh status after restart and never create p
   assert.equal((await snapshot()).resolved.length, 0)
   await status({ terminalId: undefined, state: 'working' })
   assert.equal((await snapshot()).counts.working, 1)
+})
+
+test('chat liveness checks both thresholds, accepts ISO and seconds, and keeps history out of posts', async () => {
+  const host = await start()
+  const now = Date.now()
+  const sessionId = 'session-demo'
+  const updatedAt = now - 15_000
+  const recent = {
+    sessionId,
+    updatedAt,
+    title: 'discard',
+    agent: 'codex',
+    branch: null,
+    running: true,
+    hostId: 'local',
+    workspaceId: 'work',
+    createdAt: null,
+    messageCount: 1,
+    totalTokens: 0
+  }
+  host.respond('agent.listSessions', { sessions: [recent], truncated: false })
+  await status({ receivedAt: now - 605_000, terminalId: undefined })
+  const view = await snapshot()
+  assert.equal(view.counts.working, 1)
+  assert.equal(view.workers[0].lastActivity, updatedAt)
+  assert.deepEqual(host.callsOf('agent.listSessions'), [{ limit: 50 }])
+  // The Orca mock enforces the current response schema. Exercise alternate
+  // producer shapes directly at the liveness boundary.
+  const probe = { ...view.workers[0] }
+  for (const [value, expected] of [
+    [new Date(now - 10_000).toISOString(), now - 10_000],
+    [String(Math.floor(now / 1000)), Math.floor(now / 1000) * 1000]
+  ] as const) {
+    const api = { host: { call: async () => ({ result: { sessions: [{ sessionId, updatedAt: value }] } }) } }
+    await refreshActivity(api as unknown as OrcaWorkerApi, [probe])
+    assert.equal(probe.lastActivity, expected)
+  }
+  host.respond('agent.listSessions', { sessions: [{ ...recent, sessionId: 'second' }], truncated: false })
+  await status({ terminalId: 'second', sessionId: 'second', paneKey: 'second', receivedAt: now - 1_300_000 })
+  assert.equal((await snapshot()).counts.working, 2)
+  assert.ok(!JSON.stringify([worker.posts, host.data().storage]).includes('discard'))
+})
+
+test('a fresh agent timestamp wins independently of unavailable history, never across sessions', async () => {
+  const host = await start()
+  const now = Date.now()
+  host.respond('agent.listSessions', () => {
+    throw new Error('offline')
+  })
+  host.respond('agents.list', {
+    agents: [
+      {
+        terminalId: 'term',
+        sessionId: 'old',
+        stateStartedAt: now,
+        state: 'working',
+        agent: 'codex',
+        title: null
+      },
+      {
+        terminalId: 'term',
+        sessionId: 'session-demo',
+        stateStartedAt: now - 4000,
+        state: 'working',
+        agent: 'codex',
+        title: null
+      }
+    ]
+  })
+  await status({ receivedAt: now - 605_000 })
+  assert.equal((await snapshot()).workers[0].lastActivity, now - 4000)
+  await status({ receivedAt: now - 605_000, sessionId: 'silent', paneKey: 'other', terminalId: 'other' })
+  assert.equal((await snapshot()).counts.L1, 1)
+  host.respond('agent.listSessions', {
+    sessions: [
+      null,
+      {},
+      { sessionId: 'broken', updatedAt: 'invalid' },
+      { sessionId: 'broken', updatedAt: now + 86_400_000 }
+    ]
+  })
+  await status({ receivedAt: now - 1_300_000, sessionId: 'broken', paneKey: 'bad', terminalId: 'bad' })
+  assert.equal((await snapshot()).counts.L2, 1)
+})
+
+const ps = 'demo · repo · host=local · active 1m ago · under bot team bot\n--worktree id:repo::/projects/demo'
+async function demo() {
+  await worker.emit('workspace.created', {
+    workspaceId: 'work',
+    kind: 'worktree',
+    path: '/projects/demo',
+    branch: 'fix'
+  })
+  await status({ title: 'discard' })
+  await tool({ exitCode: 1 })
+  await tool({ exitCode: 1 })
+}
+
+test('manual RPC works with automation off, updates the card, and refuses stale or duplicate requests', async () => {
+  const calls: string[][] = []
+  await start(mockHost({ results, settings: { autoWakeCoordinator: false } }), async (_, args) => {
+    calls.push(args)
+    return ps
+  })
+  await demo()
+  assert.equal((await snapshot()).workers[0].wake?.status.kind, 'auto_wake_disabled')
+  assert.equal(calls.length, 0)
+  const input = { level: 'L1', key: 'term', sessionId: 'session-demo' } as const
+  assert.equal((await worker.request('worker.wake', { ...input, sessionId: 'old' })).kind, 'stale')
+  const sent = await worker.request('worker.wake', input)
+  assert.deepEqual(sent, { kind: 'sent', bot: 'team bot', manual: true })
+  assert.deepEqual((await snapshot()).workers[0].wake?.status, sent)
+  assert.equal((await snapshot()).workers[0].wake?.count, 0)
+  assert.equal((await worker.request('worker.wake', input)).kind, 'cooldown')
+  await tool({ ok: true })
+  assert.equal((await worker.request('worker.wake', input)).kind, 'stale')
+  assert.equal(calls.length, 2)
+  assert.ok(!JSON.stringify(calls).includes('discard'))
+})
+
+test('only new alert levels wake automatically, and resolution clears the incident budget', async () => {
+  const sent: string[] = []
+  await start(mockHost({ results }), async (_, args) => {
+    if (args[0] === 'worktree') return ps
+    sent.push(args[9])
+    return ''
+  })
+  await demo()
+  await worker.request('tower.clearResolved')
+  await tool({ exitCode: 1 })
+  await tool({ exitCode: 1 })
+  await tool({ exitCode: 1 })
+  assert.equal((await snapshot()).workers[0].wake?.count, 2)
+  assert.deepEqual(sent, ['[Watchtower L1] Quick look: demo', '[Watchtower L2] Bonk it: demo'])
+  await tool({ ok: true })
+  assert.equal((await snapshot()).workers[0].wake, undefined)
+  await tool({ exitCode: 1 })
+  await tool({ exitCode: 1 })
+  await worker.request('tower.clearResolved')
+  assert.equal((await snapshot()).workers[0].wake?.count, 1)
+  assert.equal(sent.length, 3)
+})
+
+test('quota RPC reuses the cached probe until explicitly refreshed', async () => {
+  let calls = 0
+  await start(mockHost({ results }), async () => {
+    calls++
+    return JSON.stringify({ channels: [{ agent: 'codex', ok: true, windows: [] }] })
+  })
+  assert.equal((await worker.request('quota.get')).state, 'ok')
+  await worker.request('quota.get')
+  await worker.request('quota.refresh')
+  assert.equal(calls, 2)
+})
+
+test('a late discovery cannot send or resurrect a resolved incident', async () => {
+  let finish!: (listing: string) => void
+  const discovery = new Promise<string>((resolve) => {
+    finish = resolve
+  })
+  const calls: string[] = []
+  await start(mockHost({ results }), async (_, args) => {
+    calls.push(args[0])
+    return discovery
+  })
+  await demo()
+  assert.equal((await snapshot()).workers[0].wake?.status.kind, 'pending')
+  await tool({ ok: true })
+  finish(ps)
+  await worker.request('tower.clearResolved')
+  assert.deepEqual(calls, ['worktree'])
+  assert.equal((await snapshot()).workers[0].wake, undefined)
+})
+
+test('a manual request never contacts a bot home even with an owner-shaped prompt', async () => {
+  const calls: string[] = []
+  await start(mockHost({ results, settings: { autoWakeCoordinator: false } }), async (_, args) => {
+    calls.push(args[0])
+    return ps.replace('under bot', 'home of bot') + '\n  last asked: under bot other'
+  })
+  await demo()
+  const input = { key: 'term', sessionId: 'session-demo', level: 'L1' } as const
+  assert.deepEqual(await worker.request('worker.wake', input), { kind: 'home_of_bot' })
+  assert.equal((await snapshot()).workers[0].wake?.status.kind, 'home_of_bot')
+  assert.deepEqual(calls, ['worktree'])
+})
+
+test('restarting during a pane-only alert does not replay it or spend another automatic wake', async () => {
+  const sent: string[] = []
+  const run = async (_file: string, args: string[]) => {
+    if (args[0] === 'worktree') return ps
+    sent.push(args[9])
+    return ''
+  }
+  const host = await start(
+    mockHost({
+      results: {
+        ...results,
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'work',
+              name: 'demo',
+              path: '/projects/demo',
+              branch: 'fix',
+              kind: 'worktree',
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        }
+      }
+    }),
+    run
+  )
+  const chat = {
+    terminalId: undefined,
+    paneKey: 'structured-agent-session-demo',
+    mainAgent: { state: 'working' as const, stateStartedAt: Date.now() - 1_300_000 }
+  }
+  await status(chat)
+  await worker.request('tower.clearResolved')
+  await snapshot()
+  assert.equal(sent.length, 1)
+  await worker.deactivate()
+  await start(host, run)
+  assert.deepEqual((await snapshot()).workers, [])
+  await status(chat)
+  await worker.request('tower.clearResolved')
+  assert.equal((await snapshot()).workers[0].wake?.count, 1)
+  assert.equal(sent.length, 1)
+  await status({ ...chat, state: 'done' })
+  assert.equal((await snapshot()).resolved.length, 1)
 })

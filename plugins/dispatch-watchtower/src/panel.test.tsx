@@ -15,7 +15,7 @@ afterEach(() => {
 const empty: Snapshot = {
   workers: [],
   resolved: [],
-  limits: { failures: 2, idleMs: 300000 },
+  limits: { failures: 2, idleMs: 600000 },
   counts: { working: 0, L1: 0, L2: 0, L3: 0 },
   warning: ''
 }
@@ -23,8 +23,10 @@ const empty: Snapshot = {
 test('live push, one-click diagnostic requests and manual copy fallback', async () => {
   const host = mockHost({
     requests: {
+      'quota.get': { state: 'ok', checkedAt: Date.now(), providers: [] },
       'tower.snapshot': empty,
       'watchtower.setLocale': ({ locale }) => ({ locale }),
+      'worker.wake': () => ({ kind: 'sent', bot: 'team bot', manual: true }),
       'diagnostic.copy': ({ kind }) => ({ copied: kind === 'workers', command: 'read-only diagnostic' })
     }
   })
@@ -58,9 +60,12 @@ test('live push, one-click diagnostic requests and manual copy fallback', async 
   })
   assert.ok(view.find({ text: 'Build' }))
   assert.ok(view.find({ text: '2 consecutive tool failures' }))
-  await view.press({ text: 'Workers' })
+  assert.ok(view.find({ label: 'L1 Quick look · Watching' }))
+  await view.press({ text: 'Ping coordinator' })
+  assert.match(JSON.stringify(host.callsOf('plugin.request')), /worker\.wake/)
+  await view.press({ text: 'Copy task list' })
   assert.ok(view.find({ text: 'Copied' }))
-  await view.press({ text: 'Session query' })
+  await view.press({ text: 'Copy check cmd' })
   assert.equal(view.find({ type: 'CodeView' })?.props.code, 'read-only diagnostic')
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
@@ -70,6 +75,7 @@ test('live push, one-click diagnostic requests and manual copy fallback', async 
 test('sessions tab loads on demand and filters by title, agent, branch or ID', async () => {
   const host = mockHost({
     requests: {
+      'quota.get': { state: 'ok', checkedAt: Date.now(), providers: [] },
       'tower.snapshot': empty,
       'watchtower.setLocale': ({ locale }) => ({ locale }),
       'sessions.list': {
@@ -116,6 +122,7 @@ test('unavailable session history leaves monitoring accessible', async () => {
   view = await mount(panel, {
     host: mockHost({
       requests: {
+        'quota.get': { state: 'ok', checkedAt: Date.now(), providers: [] },
         'tower.snapshot': empty,
         'watchtower.setLocale': ({ locale }) => ({ locale }),
         'sessions.list': () => {
@@ -149,7 +156,8 @@ test('native Chinese, compact worker labels, stage filters and muted recovered h
     tag: '9e5c9f',
     name: 'demo / build',
     level: 'L1',
-    trigger: 'failures'
+    trigger: 'failures',
+    wake: { count: 1, last: {}, status: { kind: 'sent', bot: 'team bot', manual: false } }
   } as const
   const data: Snapshot = {
     ...empty,
@@ -172,6 +180,7 @@ test('native Chinese, compact worker labels, stage filters and muted recovered h
   const host = mockHost({
     settings: { language: 'auto' },
     requests: {
+      'quota.get': { state: 'ok', checkedAt: Date.now(), providers: [] },
       'tower.snapshot': data,
       'watchtower.setLocale': ({ locale }) => ({ locale }),
       'tower.clearResolved': { ...data, resolved: [] }
@@ -179,32 +188,51 @@ test('native Chinese, compact worker labels, stage filters and muted recovered h
   })
   view = await mount(panel, { host, locale: 'zh-TW' })
   assert.match(JSON.stringify(host.callsOf('plugin.request')), /zh-CN/)
-  assert.ok(view.find({ text: '当前活跃 2' }))
-  assert.ok(view.find({ text: '连续 2 次工具失败' }))
-  assert.ok(view.find({ text: /连续失败 4 次或静默 10 分钟/ }))
+  assert.ok(view.find({ text: '当前任务 2' }))
+  assert.ok(view.find({ label: 'L1 简单看看 · 提醒中' }))
+  assert.ok(view.find({ text: '已自动叫醒 team bot（第 1/2 次）' }))
+  assert.ok(view.find({ text: '喊总控看看' }))
+  assert.ok(view.find({ text: '工具连续失败 2 次' }))
+  assert.ok(view.find({ text: /连续失败 4 次或静默 20 分钟/ }))
   assert.equal(view.find({ text: 'demo / build' })?.props.truncate, true)
   assert.ok(view.find({ text: '#9e5c9f' }))
   assert.ok(view.find({ type: 'RelativeTime' }))
   assert.ok(!JSON.stringify(view.tree()).includes('structured-agent-session-'))
   assert.equal(view.findAll({ type: 'Callout' }).length, 1)
   assert.equal(view.findAll({ type: 'ListItem' }).length, 4)
-  await view.press({ type: 'ListItem', text: /轻纠偏/ })
+  await view.press({ type: 'ListItem', text: /简单看看/ })
   assert.equal(view.find({ text: 'demo / review' }), null)
-  await view.press({ type: 'ListItem', text: /轻纠偏/ })
+  await view.press({ type: 'ListItem', text: /简单看看/ })
   assert.ok(view.find({ text: 'demo / review' }))
   assert.equal(view.find({ type: 'Text', text: /demo \/ archive/ }), null)
-  await view.toggle({ type: 'Collapsible', label: /历史告警/ })
+  await view.toggle({ type: 'Collapsible', label: /已摆平的提醒/ })
   assert.ok(view.find({ type: 'Text', text: /demo \/ archive/ }))
-  assert.equal(view.find({ type: 'Badge', text: /已恢复/ })?.props.tone, 'neutral')
-  await view.press({ text: '清空已恢复' })
+  assert.equal(view.find({ type: 'Badge', text: /已摆平/ })?.props.tone, 'neutral')
+  await view.press({ text: '清空已摆平的提醒' })
   assert.equal(view.find({ type: 'Text', text: /demo \/ archive/ }), null)
   await view.press({ text: '中 / EN' })
   assert.equal(host.data().settings.language, 'en')
-  assert.ok(view.find({ text: '2 Active' }))
+  assert.ok(view.find({ text: '2 tasks' }))
   assert.ok(view.find({ text: '2 consecutive tool failures' }))
   assert.equal(view.find({ type: 'RelativeTime' }), null)
+  await view.post('tower.changed', {
+    ...empty,
+    workers: [
+      { ...base, level: 'L2', trigger: 'idle', lastActivity: now - 1_300_000 },
+      { ...base, level: 'L3', paneKey: 'release', sessionId: 'release', state: 'waiting', trigger: 'human' }
+    ],
+    counts: { ...empty.counts, L2: 1, L3: 1 }
+  })
+  assert.ok(view.find({ label: 'L2 Bonk it · Escalated' }))
+  assert.ok(view.find({ label: 'L3 Take the wheel · Needs you' }))
+  assert.ok(view.find({ text: 'Bonk via coordinator' }))
+  assert.equal(view.find({ text: 'Ping coordinator' }), null)
   await view.press({ text: '中 / EN' })
   assert.equal(host.data().settings.language, 'zh-CN')
+  assert.ok(view.find({ label: 'L2 他有问题，锤他 · 提醒中' }))
+  assert.ok(view.find({ label: 'L3 犯病了，赶紧接管下 · 待接管' }))
+  assert.ok(view.find({ text: '叫总控来锤' }))
+  assert.ok(!JSON.stringify(view.tree()).includes('活跃中'))
 })
 
 test('routing edits both routes, tiers and enabled status, preserves drafts, copies and resets', async () => {
@@ -219,6 +247,7 @@ test('routing edits both routes, tiers and enabled status, preserves drafts, cop
   const host = mockHost({
     settings: { language: 'en' },
     requests: {
+      'quota.get': { state: 'ok', checkedAt: Date.now(), providers: [] },
       'tower.snapshot': empty,
       'watchtower.getRouting': initial,
       'watchtower.saveRouting': ({ config }) => {
@@ -265,6 +294,7 @@ test('routing conflict retains the draft and reload requires explicit confirmati
   const host = mockHost({
     settings: { language: 'zh-CN' },
     requests: {
+      'quota.get': { state: 'ok', checkedAt: Date.now(), providers: [] },
       'tower.snapshot': empty,
       'watchtower.getRouting': {
         config: defaultRouting(),
@@ -291,4 +321,58 @@ test('routing conflict retains the draft and reload requires explicit confirmati
   await view.press({ label: '重新读取路由文件' })
   await view.press({ text: '重新加载' })
   assert.equal(view.valueOf({ label: '备注' }), '')
+})
+
+test('quota stays quiet at 15%, highlights low windows and shows a single Live warning on errors', async () => {
+  const usage = (left: number) => ({
+    state: 'ok' as const,
+    checkedAt: Date.now(),
+    providers: [
+      {
+        name: 'Codex' as const,
+        ok: true,
+        windows: [
+          { group: '' as const, span: 'week', left },
+          { group: '' as const, span: '5h', left }
+        ]
+      }
+    ]
+  })
+  let current: import('./protocol').Quota = usage(15)
+  let refreshes = 0
+  const host = mockHost({
+    settings: { language: 'en' },
+    requests: {
+      'tower.snapshot': empty,
+      'quota.get': () => current,
+      'quota.refresh': () => {
+        current = refreshes++ ? { state: 'error', checkedAt: Date.now(), providers: [] } : usage(14.9)
+        return current
+      },
+      'watchtower.getRouting': {
+        config: defaultRouting(),
+        saved: false,
+        mirrored: true,
+        path: 'routing.json',
+        models: []
+      }
+    }
+  })
+  view = await mount(panel, { host })
+  assert.equal(view.findAll({ type: 'Callout' }).length, 0)
+  await view.select({ label: 'View' }, 'routing')
+  assert.ok(view.find({ text: 'Quota left' }))
+  assert.ok(view.find({ text: 'Checked' }))
+  assert.equal(view.find({ type: 'Badge', text: 'Weekly 15%' })?.props.tone, 'neutral')
+  await view.press({ text: 'Refresh' })
+  assert.equal(view.find({ type: 'Badge', text: '5h 14.9%' })?.props.tone, 'warning')
+  await view.select({ label: 'View' }, 'live')
+  assert.equal(view.findAll({ type: 'Callout' }).length, 1)
+  assert.ok(view.find({ text: /Below 15% quota/ }))
+  await view.select({ label: 'View' }, 'routing')
+  await view.press({ text: 'Refresh' })
+  await view.select({ label: 'View' }, 'live')
+  assert.equal(view.findAll({ type: 'Callout' }).length, 1)
+  assert.ok(view.find({ text: /Quota check failed/ }))
+  assert.equal(refreshes, 2)
 })

@@ -5,6 +5,36 @@ export type Locale = 'zh-CN' | 'en'
 export type Level = 'working' | 'L1' | 'L2' | 'L3'
 export type Trigger = 'outage' | 'human' | 'failures' | 'idle'
 export type Limits = { failures: number; idleMs: number }
+export type WakeLevel = 'L1' | 'L2'
+export type WakeStatus =
+  | { kind: 'sent'; bot: string; manual: boolean }
+  | { kind: 'cooldown'; until: number }
+  | {
+      kind:
+        | 'home_of_bot'
+        | 'no_owner'
+        | 'unmatched_workspace'
+        | 'auto_wake_disabled'
+        | 'incident_cap'
+        | 'error'
+        | 'pending'
+        | 'stale'
+        | 'not_sent'
+    }
+export type WakeState = {
+  count: number
+  last: Partial<Record<WakeLevel, number>>
+  status: WakeStatus
+}
+export type Quota = {
+  checkedAt: number
+  state: 'ok' | 'error' | 'unavailable'
+  providers: {
+    name: 'Antigravity' | 'Codex' | 'Pi'
+    ok: boolean
+    windows: { group: 'Gemini' | 'Claude / GPT' | ''; span: string; left: number }[]
+  }[]
+}
 export type Worker = {
   paneKey: string | null
   terminalId: string | null
@@ -15,6 +45,8 @@ export type Worker = {
   stateStartedAt: number
   lastActivity: number
   failures: number
+  failureSince?: number
+  wake?: WakeState
   outage: boolean
   level: Level
 }
@@ -53,6 +85,12 @@ declare module 'orca' {
   interface PluginRequests {
     'tower.snapshot': { output: Snapshot }
     'tower.clearResolved': { output: Snapshot }
+    'worker.wake': {
+      input: { key: string; sessionId: string | null; level: WakeLevel }
+      output: WakeStatus
+    }
+    'quota.get': { output: Quota }
+    'quota.refresh': { output: Quota }
     'watchtower.setLocale': { input: { locale: Locale }; output: { locale: Locale } }
     'sessions.list': { output: Inventory }
     'diagnostic.copy': { input: Diagnostic; output: CopyResult }

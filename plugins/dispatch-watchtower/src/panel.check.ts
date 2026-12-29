@@ -1,4 +1,6 @@
 import { defineCheck, hostError } from 'orca/testing'
+import { defaultRouting } from './routing-schema'
+import type { Quota } from './protocol'
 
 const now = Date.now()
 const terminal = { title: null, agent: 'codex' }
@@ -9,10 +11,18 @@ const results = {
   'agent.listSessions': { sessions: [], truncated: false }
 }
 const persisted = { plugin: { section: 'sessions' } }
+const quota = (left: number): Quota => ({
+  state: 'ok',
+  checkedAt: now,
+  providers: [{ name: 'Codex', ok: true, windows: [{ group: '', span: '5h', left }] }]
+})
+const requests = { 'quota.get': quota(55) }
 
 export default defineCheck({
-  empty: { results },
+  empty: { results, requests },
   busy: {
+    requests,
+    settings: { autoWakeCoordinator: false },
     results: {
       ...results,
       'workspace.list': {
@@ -24,8 +34,8 @@ export default defineCheck({
       'agents.list': {
         agents: [
           { ...terminal, terminalId: 'compile', state: 'working', stateStartedAt: now },
-          { ...terminal, terminalId: 'lint', state: 'working', stateStartedAt: now - 360_000 },
-          { ...terminal, terminalId: 'review', state: 'working', stateStartedAt: now - 780_000 },
+          { ...terminal, terminalId: 'lint', state: 'working', stateStartedAt: now - 660_000 },
+          { ...terminal, terminalId: 'review', state: 'working', stateStartedAt: now - 1_380_000 },
           {
             ...terminal,
             terminalId: 'release',
@@ -38,7 +48,8 @@ export default defineCheck({
     }
   },
   chinese: {
-    settings: { language: 'zh-CN' },
+    requests: { 'quota.get': quota(10) },
+    settings: { language: 'zh-CN', autoWakeCoordinator: false },
     results: {
       ...results,
       'workspace.list': {
@@ -60,9 +71,23 @@ export default defineCheck({
             ...terminal,
             terminalId: 'structured-agent-session-9e5c9f00-0000-4000-8000-000000000000',
             state: 'working',
-            stateStartedAt: now - 540_000
+            stateStartedAt: now - 740_000
           }
         ]
+      }
+    }
+  },
+  routing: {
+    results,
+    persisted: { plugin: { section: 'routing' } },
+    requests: {
+      'quota.get': quota(14),
+      'watchtower.getRouting': {
+        config: defaultRouting(),
+        saved: false,
+        mirrored: true,
+        models: [],
+        path: 'routing.json'
       }
     }
   },

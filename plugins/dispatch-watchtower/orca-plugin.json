@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "dispatch-watchtower",
   "name": "Dispatch Watchtower",
-  "version": "0.2.0",
-  "description": "Monitor agent health, browse local sessions and edit local model routing. Uses a system clipboard writer on request.",
+  "version": "0.3.0",
+  "description": "Track worker health, ping owning coordinators via the local CLI, check quota with Python and edit local model routing. Uses the clipboard on request.",
   "engines": { "orca": ">=1.4.323" },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -48,7 +48,18 @@
         "key": "idleMinutes",
         "title": "Minutes without activity for L1 / L1 静默分钟数",
         "description": "Working agents only. L2 starts after twice this interval. / 仅适用于运行中任务，L2 时长翻倍。",
-        "type": "integer", "minimum": 1, "maximum": 1440, "default": 5
+        "type": "integer", "minimum": 1, "maximum": 1440, "default": 10
+      },
+      {
+        "key": "autoWakeCoordinator",
+        "title": "Ping the coordinator at L1 and L2 / L1 和 L2 自动叫醒总控",
+        "description": "Up to two local CLI messages per incident. / 每次提醒最多通过本机命令行自动发送两条消息。",
+        "type": "boolean", "default": true
+      },
+      {
+        "key": "wakeCooldownMinutes",
+        "title": "Minutes between pings at the same level / 同一任务同级唤醒冷却分钟数",
+        "type": "number", "minimum": 1, "maximum": 180, "default": 15
       },
       {
         "key": "notifyOwner",
