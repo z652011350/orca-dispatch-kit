@@ -13,9 +13,75 @@ Multi-agent orchestration toolkit for [Orca](https://orca.stably.ai): unified Bo
   - Subscribes to `agent.status.changed`, `workspace.created`, `workspace.removed`, and `agent.tool.after` to surface L1/L2/L3 health escalations and browse read-only local session metadata (`agent.listSessions`).
   - Feasibility notes in [`plugins/dispatch-watchtower/docs/PROBE.md`](plugins/dispatch-watchtower/docs/PROBE.md).
 
-## Quick Start
+## Importing `dispatch-watchtower` as an Orca Plugin
 
-### 1. Mount the routing skill
+> Requires **Orca >= 1.4.323**. If Orca reports `plugin_system_disabled`, enable plugins first in **Settings → Plugins → Turn on plugins** (or `orca plugin system on` on headless servers).
+
+### Option A — Local Install (Recommended for Daily Use)
+
+Clone this repository, validate the plugin folder, and run `orca plugin install`:
+
+```bash
+git clone https://github.com/z652011350/orca-dispatch-kit.git
+cd orca-dispatch-kit
+
+# 1. Static validation & panel render check (optional but recommended)
+orca plugin validate plugins/dispatch-watchtower --json
+orca plugin check plugins/dispatch-watchtower --json
+
+# 2. Dry-run install to inspect requested capabilities and get the exact approval fingerprint
+orca plugin install "$(pwd)/plugins/dispatch-watchtower" --json
+```
+
+Because `dispatch-watchtower` runs a `trusted-worker` and requests 6 minimal read/own capabilities (`workspace:read`, `agent:read`, `history:read`, `notifications:show`, `storage:own`, `settings:own`), the first install exits with code `3` (`approval_required`) without writing anything.
+
+Review the printed grants and `approvalFingerprint`, then re-run with `--approve`:
+
+```bash
+# 3. Approve and install using the fingerprint printed in step 2
+orca plugin install "$(pwd)/plugins/dispatch-watchtower" --json --approve <fingerprint>
+
+# 4. Verify running status and open the Control Tower panel
+orca plugin list --json
+orca plugin open local.dispatch-watchtower --panel tower
+```
+
+To upgrade after pulling new commits, re-run `orca plugin install "$(pwd)/plugins/dispatch-watchtower" --json` (and approve again if files or capabilities changed). To remove the plugin and its stored state:
+
+```bash
+orca plugin uninstall local.dispatch-watchtower --json
+```
+
+### Option B — Development Mode (Hot Reload While Editing)
+
+Use `dev load` or `dev watch` when modifying `plugins/dispatch-watchtower/` locally:
+
+```bash
+# Load as a development folder (first run returns approval_required; re-run with --approve <fingerprint>)
+orca plugin dev load "$(pwd)/plugins/dispatch-watchtower" --json
+
+# Or stream logs and reload on file saves
+orca plugin dev watch "$(pwd)/plugins/dispatch-watchtower" --check --json
+
+# Inspect logs or capture a panel screenshot
+orca plugin logs local.dispatch-watchtower
+orca plugin shot local.dispatch-watchtower --panel tower --out watchtower.png --json
+
+# Unload when finished
+orca plugin dev unload "$(pwd)/plugins/dispatch-watchtower" --json
+```
+
+### Option C — Remote / Multi-Machine Catalog Distribution (Notes)
+
+Because this repository bundles both `skills/` and `plugins/dispatch-watchtower/` (rather than placing `orca-plugin.json` at the repo root), shorthand `orca plugin install <owner>/<repo>` does not apply directly. To distribute subdirectory plugins remotely across machines with `orca plugin catalog add` and `orca plugin update --all`, generate a catalog entry from the committed plugin and maintain an `orca-catalog.json` at the repository root:
+
+```bash
+orca plugin release-entry plugins/dispatch-watchtower --json
+```
+
+## Mounting the Routing Skill & Helper Scripts
+
+Orca's plugin system manages panels, workers, hooks, themes, MCP servers, and VM recipes; Agent Skills are mounted separately via symlinks:
 
 ```bash
 ln -s "$(pwd)/skills/orca-model-routing" ~/.agents/skills/orca-model-routing
@@ -24,21 +90,15 @@ ln -sfn ../../../.agents/skills/orca-model-routing ~/.gemini/config/skills/orca-
 ln -sfn ../../.agents/skills/orca-model-routing ~/.claude/skills/orca-model-routing
 ```
 
-### 2. Run zero-cost quota probe & read-only session search
+Run the bundled helpers:
 
 ```bash
+# Zero-LLM-cost quota & channel readiness probe
 python3 ~/.agents/skills/orca-model-routing/scripts/check_quota.py --probe-pi
+
+# CJK-safe historical session search & non-mutating read-only Q&A
 python3 ~/.agents/skills/orca-model-routing/scripts/ask_session.py search "keyword" --limit 10
 python3 ~/.agents/skills/orca-model-routing/scripts/ask_session.py ask <session_id> "Why was option B rejected?"
-```
-
-### 3. Validate & install the Dispatch Watchtower plugin
-
-```bash
-orca plugin validate plugins/dispatch-watchtower --json
-orca plugin check plugins/dispatch-watchtower --json
-orca plugin install "$(pwd)/plugins/dispatch-watchtower" --json
-# Review the printed capabilities & fingerprint, then re-run with --approve <fingerprint>
 ```
 
 ## License
