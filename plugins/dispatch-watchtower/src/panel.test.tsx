@@ -1,7 +1,7 @@
 import { afterEach, assert, hostError, mockHost, mount, test, type TestPanel } from 'orca/testing'
 import * as panel from './panel'
 import { defaultRouting, type RoutingConfig } from './routing-schema'
-import type { Snapshot, WorkerView } from './protocol'
+import type { Diagnostic, Snapshot, WorkerView } from './protocol'
 
 let view: TestPanel | undefined
 afterEach(() => {
@@ -16,7 +16,7 @@ const empty: Snapshot = {
   workers: [],
   resolved: [],
   limits: { failures: 2, idleMs: 600000 },
-  counts: { working: 0, L1: 0, L2: 0, L3: 0 },
+  counts: { working: 0, waiting: 0, L1: 0, L2: 0 },
   warning: ''
 }
 
@@ -36,19 +36,22 @@ function buildTask(): WorkerView {
     level: 'L1',
     failures: 2,
     stateStartedAt: now,
-    lastActivity: now,
-    outage: false
+    lastActivity: now
   }
 }
 
 test('live push, one-click diagnostic requests and manual copy fallback', async () => {
+  const requests: Diagnostic[] = []
   const host = mockHost({
     requests: {
       'quota.get': { state: 'ok', checkedAt: Date.now(), providers: [] },
       'tower.snapshot': empty,
       'watchtower.setLocale': ({ locale }) => ({ locale }),
       'worker.wake': () => ({ kind: 'sent', bot: 'team bot', manual: true }),
-      'diagnostic.copy': ({ kind }) => ({ copied: kind === 'workers', command: 'read-only diagnostic' })
+      'diagnostic.copy': (input) => {
+        requests.push(input)
+        return { copied: input.kind === 'workers', command: 'read-only diagnostic' }
+      }
     }
   })
   view = await mount(panel, { host })
@@ -60,13 +63,23 @@ test('live push, one-click diagnostic requests and manual copy fallback', async 
   })
   assert.ok(view.find({ text: 'Build' }))
   assert.ok(view.find({ text: '2 consecutive tool failures' }))
-  assert.ok(view.find({ label: 'L1 Quick look · Watching' }))
+  assert.equal(view.find({ label: 'L1 Quick look · Watching' })?.props.tone, 'warning')
+  assert.equal(view.find({ type: 'Text', text: 'L1:1' })?.props.tone, 'warning')
+  assert.equal(view.find({ type: 'Text', text: 'L2:0' })?.props.tone, 'neutral')
   await view.press({ text: 'Ping coordinator' })
   assert.match(JSON.stringify(host.callsOf('plugin.request')), /worker\.wake/)
   await view.press({ text: 'Copy task list' })
   assert.ok(view.find({ text: 'Copied' }))
-  await view.press({ text: 'Copy check cmd' })
+  assert.equal(view.find({ text: 'Copy ask cmd' }), null)
+  await view.press({ text: 'Copy live check' })
+  assert.deepEqual(requests, [
+    { kind: 'workers', sessionId: null },
+    { kind: 'live', sessionId: null }
+  ])
   assert.equal(view.find({ type: 'CodeView' })?.props.code, 'read-only diagnostic')
+  await view.press({ text: '中 / EN' })
+  assert.ok(view.find({ text: '复制实时状态' }))
+  assert.equal(view.find({ type: 'CodeView' }), null)
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
   assert.deepEqual(view.refusals, [])
@@ -166,6 +179,60 @@ test('sessions tab loads on demand and filters by title, agent, branch or ID', a
   assert.deepEqual(view.refusals, [])
 })
 
+test('session asks use only valid IDs and keep feedback on the selected history row', async () => {
+  const task = buildTask()
+  const requests: Diagnostic[] = []
+  const host = mockHost({
+    settings: { language: 'en' },
+    requests: {
+      'quota.get': { state: 'ok', checkedAt: Date.now(), providers: [] },
+      'tower.snapshot': { ...empty, workers: [task], counts: { ...empty.counts, L1: 1 } },
+      'sessions.list': {
+        truncated: false,
+        sessions: ['past', 'other', '-unsafe', 'bad id', 'x'.repeat(161)].map((sessionId) => ({
+          sessionId,
+          title: sessionId,
+          agent: 'codex',
+          branch: null,
+          updatedAt: 1,
+          running: false
+        }))
+      },
+      'diagnostic.copy': (input) => {
+        requests.push(input)
+        return { copied: input.sessionId === 'other', command: 'ask ' + input.sessionId }
+      }
+    }
+  })
+  view = await mount(panel, { host })
+  await view.select({ label: 'View' }, 'sessions')
+  const buttons = view.findAll({ type: 'Button', text: 'Copy ask cmd' })
+  assert.equal(buttons.length, 2)
+  assert.equal(view.find({ text: 'Copy live check' }), null)
+  await view.press(buttons[0])
+  assert.equal(view.find({ type: 'CodeView' })?.props.code, 'ask past')
+  assert.ok(view.find({ text: 'Select and copy the text below' }))
+  await view.select({ label: 'View' }, 'live')
+  assert.equal(view.find({ type: 'CodeView' }), null)
+  await view.select({ label: 'View' }, 'sessions')
+  await view.type({ label: 'Filter sessions' }, 'other', { replace: true })
+  assert.equal(view.find({ type: 'CodeView' }), null)
+  await view.press({ text: 'Copy ask cmd' })
+  assert.ok(view.find({ text: 'Copied' }))
+  await view.press({ text: '中 / EN' })
+  assert.equal(view.find({ text: '已复制' }), null)
+  await view.type({ label: '筛选会话' }, 'past', { replace: true })
+  await view.press({ text: '复制追问命令' })
+  assert.ok(view.find({ text: '请选中并复制下方文本' }))
+  await view.press({ text: '中 / EN' })
+  assert.equal(view.find({ type: 'CodeView' }), null)
+  assert.deepEqual(requests, [
+    { kind: 'session', sessionId: 'past' },
+    { kind: 'session', sessionId: 'other' },
+    { kind: 'session', sessionId: 'past' }
+  ])
+})
+
 test('unavailable session history leaves monitoring accessible', async () => {
   view = await mount(panel, {
     host: mockHost({
@@ -197,7 +264,6 @@ test('native Chinese, compact worker labels, stage filters and muted recovered h
     stateStartedAt: now,
     workspaceId: null,
     workspaceListId: null,
-    outage: false,
     failures: 2,
     lastActivity: now,
     runtime: 'chat',
@@ -223,7 +289,7 @@ test('native Chinese, compact worker labels, stage filters and muted recovered h
       }
     ],
     counts: { ...empty.counts, working: 1, L1: 1 },
-    resolved: [{ level: 'L1', name: 'demo / archive', tag: 'old', at: now, runtime: 'terminal' }]
+    resolved: [{ level: 'L3', name: 'demo / archive', tag: 'old', at: now, runtime: 'terminal' }]
   }
   const host = mockHost({
     settings: { language: 'auto' },
@@ -255,7 +321,10 @@ test('native Chinese, compact worker labels, stage filters and muted recovered h
   assert.equal(view.find({ type: 'Text', text: /demo \/ archive/ }), null)
   await view.toggle({ type: 'Collapsible', label: /已摆平的提醒/ })
   assert.ok(view.find({ type: 'Text', text: /demo \/ archive/ }))
-  assert.equal(view.find({ type: 'Badge', text: /已摆平/ })?.props.tone, 'neutral')
+  assert.equal(view.find({ type: 'Badge', text: '已摆平 · L3' })?.props.tone, 'neutral')
+  await view.press({ text: '中 / EN' })
+  assert.equal(view.find({ type: 'Badge', text: 'Settled · L3' })?.props.tone, 'neutral')
+  await view.press({ text: '中 / EN' })
   await view.press({ text: '清空已摆平的提醒' })
   assert.equal(view.find({ type: 'Text', text: /demo \/ archive/ }), null)
   await view.press({ text: '中 / EN' })
@@ -267,19 +336,35 @@ test('native Chinese, compact worker labels, stage filters and muted recovered h
     ...empty,
     workers: [
       { ...base, level: 'L2', trigger: 'idle', lastActivity: now - 1_300_000 },
-      { ...base, level: 'L3', paneKey: 'release', sessionId: 'release', state: 'waiting', trigger: 'human' }
+      {
+        ...base,
+        level: 'waiting',
+        paneKey: 'release',
+        sessionId: 'release',
+        state: 'waiting',
+        trigger: 'human'
+      }
     ],
-    counts: { ...empty.counts, L2: 1, L3: 1 }
+    counts: { ...empty.counts, L2: 1, waiting: 1 }
   })
-  assert.ok(view.find({ label: 'L2 Bonk it · Escalated' }))
-  assert.ok(view.find({ label: 'L3 Take the wheel · Needs you' }))
+  assert.equal(view.find({ label: 'L2 Bonk it · Escalated' })?.props.tone, 'danger')
+  assert.equal(view.find({ type: 'Callout', label: 'Waiting on you' })?.props.tone, 'neutral')
   assert.ok(view.find({ text: 'Bonk via coordinator' }))
   assert.equal(view.find({ text: 'Ping coordinator' }), null)
+  await view.press({ type: 'ListItem', text: /Waiting on you/ })
+  assert.equal(view.find({ text: 'Bonk via coordinator' }), null)
+  assert.equal(view.find({ text: /Auto-pinged/ }), null)
+  assert.ok(view.find({ text: /approval or reply/ }))
+  assert.ok(view.find({ text: 'Copy task list' }))
+  assert.ok(view.find({ text: 'Copy live check' }))
+  await view.press({ type: 'ListItem', text: /Waiting on you/ })
   await view.press({ text: '中 / EN' })
   assert.equal(host.data().settings.language, 'zh-CN')
   assert.ok(view.find({ label: 'L2 他有问题，锤他 · 提醒中' }))
-  assert.ok(view.find({ label: 'L3 犯病了，赶紧接管下 · 待接管' }))
+  assert.equal(view.find({ type: 'Callout', label: '等你点一下' })?.props.tone, 'neutral')
   assert.ok(view.find({ text: '叫总控来锤' }))
+  await view.toggle({ type: 'Collapsible', label: '升级说明' })
+  assert.ok(view.find({ type: 'Text', text: /L3 熔断由总控或工作流.*两轮.*Needs you/ }))
   assert.ok(!JSON.stringify(view.tree()).includes('活跃中'))
 })
 

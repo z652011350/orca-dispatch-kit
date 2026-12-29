@@ -1,7 +1,7 @@
 # Dispatch Watchtower feasibility probe
 
-This is the original pre-bridge assessment. See the [0.3.0 guide](../README.md)
-for current idle thresholds, coordinator messages and the quota probe.
+This is the original pre-bridge assessment. See the [plugin guide](../README.md)
+for current waiting states, alert thresholds, coordinator messages and the quota probe.
 
 Orca 1.4.323 reports Host API 1.10 in the worker test kit. Use manifest format 2,
 `pluginApi: 1`, `execution: "trusted-worker"`, a TypeScript `main` and a TSX

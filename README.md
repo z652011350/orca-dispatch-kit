@@ -12,7 +12,7 @@ Multi-agent orchestration toolkit for [Orca](https://orca.stably.ai): unified Bo
 - [`plugins/dispatch-watchtower/`](plugins/dispatch-watchtower/README.md)
   - Minimal-privilege Orca `trusted-worker` + `components` sidebar plugin (`Control Tower`) and status bar indicator (`Watchtower`).
   - Live, Sessions and Routing tabs in English or Simplified Chinese. Configure primary and fallback models in Routing and query them with the skill helper.
-  - Subscribes to `agent.status.changed`, `workspace.created`, `workspace.removed`, and `agent.tool.after` to surface L1/L2/L3 health escalations and browse read-only local session metadata (`agent.listSessions`).
+  - Separates routine approval and reply prompts from L1/L2 alerts. Live copies worker inspection commands. Sessions reads local metadata (`agent.listSessions`) and copies follow-up commands for individual sessions. Coordinators handle L3 decisions through Orca's **Needs you** card.
   - Feasibility notes in [`plugins/dispatch-watchtower/docs/PROBE.md`](plugins/dispatch-watchtower/docs/PROBE.md).
 
 ## Importing `dispatch-watchtower` as an Orca Plugin

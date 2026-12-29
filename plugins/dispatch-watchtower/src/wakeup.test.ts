@@ -115,6 +115,7 @@ test('automatic sends use fixed local arguments, independent cooldowns, two atte
   const zhBody = calls[2].at(-1)!
   assert.match(zhBody, /工具连续失败 4 次.*10 分钟/)
   assert.match(zhBody, /get_routing.py --slot S4 --json/)
+  assert.match(zhBody, /总控或工作流.*两轮.*不可逆.*Needs you/)
   assert.equal((await wake(request, state)).kind, 'incident_cap')
   assert.equal(state.count, 2)
   time++
@@ -124,7 +125,8 @@ test('automatic sends use fixed local arguments, independent cooldowns, two atte
   assert.equal(calls[4].at(-3), '[Watchtower L2] Bonk it: demo')
   const enBody = calls[4].at(-1)!
   assert.match(enBody, /Inspect the live worker first/)
-  assert.match(enBody, /Only interrupt the owner at L3/)
+  assert.match(enBody, /coordinator or workflow.*L3.*Needs you.*two rounds.*irreversible/)
+  assert.ok(!/rate limit|upstream outage|human prompt/i.test(enBody))
   assert.equal(
     enBody.split('\n').at(-1),
     'Sent by Dispatch Watchtower; do not reply to this message. Inspect and handle it directly in your own chat.'

@@ -29,6 +29,8 @@ import {
   type Tone
 } from 'orca'
 import { messages, resolveLocale, triggerText, wakeText, type Words } from './i18n'
+import { validSessionId } from './diagnostics'
+import { isAlert } from './protocol'
 import { loadRouting, Routing } from './routing-panel'
 import type { Diagnostic, Inventory, Level, Locale, Quota, Snapshot, WakeLevel, WorkerView } from './protocol'
 
@@ -46,12 +48,12 @@ const query = atom('')
 const stage = atom<Level | null>(null)
 const shown = atom(10)
 const clearError = atom(false)
-const feedback = atom<{ key: string; message: 'copied' | 'manual' | 'copyError'; command?: string } | null>(
+const feedback = atom<{ key: string; message?: 'copied' | 'manual' | 'copyError'; command?: string } | null>(
   null
 )
 
-const tone: Record<Level, Tone> = { working: 'success', L1: 'warning', L2: 'warning', L3: 'danger' }
-const stages: Level[] = ['working', 'L1', 'L2', 'L3']
+const tone: Record<Level, Tone> = { working: 'success', waiting: 'neutral', L1: 'warning', L2: 'danger' }
+const stages: Level[] = ['working', 'waiting', 'L1', 'L2']
 const words = () => messages[read(language)]
 
 async function syncLanguage() {
@@ -168,12 +170,29 @@ function Time({ at }: { at: number }) {
 }
 
 async function copy(key: string, request: Diagnostic) {
+  // A later copy or language change supersedes an in-flight response.
+  const pending = { key }
+  set(feedback, pending)
   try {
     const { command, copied } = await plugin.request('diagnostic.copy', request)
+    if (read(feedback) !== pending) return
     set(feedback, copied ? { key, message: 'copied' } : { key, message: 'manual', command })
   } catch {
-    set(feedback, { key, message: 'copyError' })
+    if (read(feedback) === pending) set(feedback, { key, message: 'copyError' })
   }
+}
+
+function CopyFeedback({ target }: { target: string }) {
+  const result = read(feedback)
+  if (result?.key !== target || !result.message) return null
+  return (
+    <Stack gap="xs">
+      <Text size="xs" muted>
+        {words()[result.message]}
+      </Text>
+      {result.command && <CodeView code={result.command} wrap />}
+    </Stack>
+  )
 }
 
 function QuotaCard({ t }: { t: Words }) {
@@ -243,7 +262,7 @@ function QuotaCard({ t }: { t: Words }) {
 
 async function ping(w: WorkerView, key: string) {
   const level = w.level
-  if (level !== 'L1' && level !== 'L2') return
+  if (!isAlert(level)) return
   const before = read(tower)
   const showIssue = (kind: 'error' | 'stale') => {
     // A push can also arrive while the manual request is in flight.
@@ -272,7 +291,8 @@ function WorkerCard({ worker: w, limits }: { worker: WorkerView; limits: Snapsho
   const t = words()
   const key = workerKey(w)
   const level = w.level
-  const result = read(feedback)
+  const alert = isAlert(level)
+  const target = 'live:' + key
   const issue = read(wakeError)
   const wakeLine =
     issue?.key === key && issue.level === level ? t.wakeStatus[issue.kind] : w.wake && wakeText(t, w.wake)
@@ -298,22 +318,25 @@ function WorkerCard({ worker: w, limits }: { worker: WorkerView; limits: Snapsho
         {level === 'working' && <Badge tone="success">{t.stage.working}</Badge>}
       </Row>
       {level !== 'working' && (
-        <Callout tone={tone[level]} title={level + ' ' + t.stage[level] + ' · ' + t.current[level]}>
+        <Callout
+          tone={tone[level]}
+          title={alert ? level + ' ' + t.stage[level] + ' · ' + t.current[level] : t.stage.waiting}
+        >
           <Stack gap="xs">
             <Text weight="medium">{triggerText(t, w, limits)}</Text>
-            {level !== 'L3' && (
+            {level === 'L1' && (
               <Text size="xs" muted>
-                {level === 'L1' ? t.next(2 * limits.failures, (2 * limits.idleMs) / 60000) : t.humanTrigger}
+                {t.next(2 * limits.failures, (2 * limits.idleMs) / 60000)}
               </Text>
             )}
             <Text size="sm">{t.guidance[level]}</Text>
-            {level !== 'L3' && wakeLine && (
+            {alert && wakeLine && (
               <Text size="xs" muted>
                 {wakeLine}
               </Text>
             )}
             <Row wrap gap="xs">
-              {level !== 'L3' && (
+              {alert && (
                 <Button
                   size="xs"
                   icon="bell"
@@ -328,7 +351,7 @@ function WorkerCard({ worker: w, limits }: { worker: WorkerView; limits: Snapsho
                 icon="copy"
                 variant="outline"
                 tooltip={t.copyWorkers}
-                onPress={() => copy(key, { kind: 'workers', sessionId: null })}
+                onPress={() => copy(target, { kind: 'workers', sessionId: null })}
               >
                 {t.workers}
               </Button>
@@ -336,20 +359,13 @@ function WorkerCard({ worker: w, limits }: { worker: WorkerView; limits: Snapsho
                 size="xs"
                 icon="copy"
                 variant="ghost"
-                tooltip={t.copyQuery}
-                onPress={() => copy(key, { kind: 'session', sessionId: w.sessionId })}
+                tooltip={t.copyLive}
+                onPress={() => copy(target, { kind: 'live', sessionId: null })}
               >
-                {t.sessionQuery}
+                {t.liveCheck}
               </Button>
             </Row>
-            {result?.key === key && (
-              <Stack gap="xs">
-                <Text size="xs" muted>
-                  {t[result.message]}
-                </Text>
-                {result.command && <CodeView code={result.command} wrap />}
-              </Stack>
-            )}
+            <CopyFeedback target={target} />
           </Stack>
         </Callout>
       )}
@@ -441,10 +457,10 @@ function Live({ data }: { data: Snapshot }) {
             <List label={t.stage[level]}>
               <ListItem current={filter === level} onPress={() => filterStage(level)}>
                 <Box align="center" gap="xs" minWidth={0}>
-                  <Text weight="semibold" tone={tone[level]}>
-                    {(level === 'working' ? '' : level + ':') + data.counts[level]}
+                  <Text weight="semibold" tone={data.counts[level] ? tone[level] : 'neutral'}>
+                    {(isAlert(level) ? level + ':' : '') + data.counts[level]}
                   </Text>
-                  <Text size="xs" tone={tone[level]}>
+                  <Text size="xs" tone={data.counts[level] ? tone[level] : 'neutral'}>
                     {t.stage[level]}
                   </Text>
                 </Box>
@@ -454,9 +470,16 @@ function Live({ data }: { data: Snapshot }) {
         ))}
       </Box>
       <Collapsible title={t.showFlow} defaultOpen={false}>
-        <Text muted size="xs">
-          {t.flow}
-        </Text>
+        <Stack gap="xs">
+          <Text size="xs">{t.flow}</Text>
+          <Text size="xs">{t.guide(data.limits.failures, data.limits.idleMs / 60000)}</Text>
+          <Text muted size="xs">
+            {t.waitingGuide}
+          </Text>
+          <Text muted size="xs">
+            {t.circuitBreaker}
+          </Text>
+        </Stack>
       </Collapsible>
       {!matches.length && (
         <EmptyState
@@ -529,6 +552,24 @@ function Sessions({ t }: { t: Words }) {
               <Text muted truncate size="xs">
                 {s.branch}
               </Text>
+            )}
+            {validSessionId(s.sessionId) && (
+              <Stack gap="xs">
+                <Row>
+                  <Button
+                    size="xs"
+                    icon="copy"
+                    variant="ghost"
+                    tooltip={t.copyAsk}
+                    onPress={() =>
+                      copy('session:' + s.sessionId, { kind: 'session', sessionId: s.sessionId })
+                    }
+                  >
+                    {t.ask}
+                  </Button>
+                </Row>
+                <CopyFeedback target={'session:' + s.sessionId} />
+              </Stack>
             )}
           </Box>
         ))

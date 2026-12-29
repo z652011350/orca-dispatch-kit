@@ -2,10 +2,16 @@ import type { HostMethods } from 'orca/host'
 import type { RoutingConfig } from './routing-schema'
 
 export type Locale = 'zh-CN' | 'en'
-export type Level = 'working' | 'L1' | 'L2' | 'L3'
-export type Trigger = 'outage' | 'human' | 'failures' | 'idle'
-export type Limits = { failures: number; idleMs: number }
 export type WakeLevel = 'L1' | 'L2'
+export type Level = 'working' | 'waiting' | WakeLevel
+export type ResolvedLevel = WakeLevel | 'L3'
+export type Trigger = 'human' | 'failures' | 'idle'
+export type Limits = { failures: number; idleMs: number }
+
+export function isAlert(level: Level): level is WakeLevel {
+  return level === 'L1' || level === 'L2'
+}
+
 export type WakeStatus =
   | { kind: 'sent'; bot: string; manual: boolean }
   | { kind: 'cooldown'; until: number }
@@ -47,12 +53,11 @@ export type Worker = {
   failures: number
   failureSince?: number
   wake?: WakeState
-  outage: boolean
   level: Level
 }
 export type WorkerView = Worker & { name: string; tag: string; runtime: string; trigger: Trigger }
 export type Resolved = {
-  level: Exclude<Level, 'working'>
+  level: ResolvedLevel
   at: number
   name: string
   tag: string
@@ -71,7 +76,7 @@ export type Inventory = {
   sessions: Pick<Session, 'sessionId' | 'agent' | 'title' | 'updatedAt' | 'running' | 'branch'>[]
   truncated: boolean
 }
-export type Diagnostic = { kind: 'workers' | 'session'; sessionId: string | null }
+export type Diagnostic = { kind: 'workers' | 'live' | 'session'; sessionId: string | null }
 export type RoutingData = {
   path: string
   models: string[]

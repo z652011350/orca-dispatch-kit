@@ -3,7 +3,7 @@ import type { Level, Limits, Store, Trigger, Worker } from './protocol'
 
 type Status = PluginEvents['agent.status.changed']
 type Tool = PluginHooks['agent.tool.after']['event']
-export const rank = { working: 0, L1: 1, L2: 2, L3: 3 }
+export const rank = { working: 0, waiting: 1, L1: 2, L2: 3 }
 
 export function limits(settings: Record<string, JsonValue>): Limits {
   function integer(value: JsonValue, max: number, fallback: number) {
@@ -20,8 +20,7 @@ export function limits(settings: Record<string, JsonValue>): Limits {
 // The hook has no normalized outcome. Never inspect command text, stderr or tool input.
 function outcome(output: Tool['output']) {
   if (!output || typeof output !== 'object' || Array.isArray(output)) return 'unknown'
-  const http = output.statusCode ?? output.status ?? output.status_code
-  if (http === 503 || http === 429) return 'outage'
+  // An HTTP status can belong to a service under test. Only use explicit tool outcomes.
   const code = output.exitCode ?? output.exit_code
   const error = output.isError ?? output.is_error
   const ok = output.success ?? output.ok
@@ -48,7 +47,6 @@ function fresh(at: number): Worker {
     stateStartedAt: at,
     lastActivity: at,
     failures: 0,
-    outage: false,
     level: 'working'
   }
 }
@@ -91,7 +89,6 @@ export function statusChanged(store: Store, event: Status) {
     delete worker.wake
     delete worker.failureSince
     worker.failures = 0
-    worker.outage = false
     worker.level = 'working'
     worker.lastActivity = started
   }
@@ -119,7 +116,6 @@ export function toolFinished(store: Store, event: Tool, now: number) {
   worker.lastActivity = Math.max(worker.lastActivity, now)
   const result = outcome(event.output)
   if (result === 'unknown') return
-  worker.outage = result === 'outage'
   worker.failures = result === 'failure' ? worker.failures + 1 : 0
   if (worker.failures) worker.failureSince ??= now
   else delete worker.failureSince
@@ -134,8 +130,8 @@ export function assess(
   trigger: Trigger
   next: number
 } {
-  if (worker.state !== 'working' || worker.outage) {
-    return { level: 'L3', trigger: worker.outage ? 'outage' : 'human', next: Infinity }
+  if (worker.state === 'waiting' || worker.state === 'blocked') {
+    return { level: 'waiting', trigger: 'human', next: Infinity }
   }
   const quiet = Math.max(0, now - worker.lastActivity)
   const failures = worker.failures / limit.failures

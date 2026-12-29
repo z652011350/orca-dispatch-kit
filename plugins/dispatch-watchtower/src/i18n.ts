@@ -19,9 +19,15 @@ const en = {
   healthy: (n: number) => n + ' on track',
   active: (n: number) => n + (n === 1 ? ' task' : ' tasks'),
   total: (n: number) => n + (n === 1 ? ' task' : ' tasks'),
-  formula: 'Tasks = On track + L1 + L2 + L3',
-  stage: { working: 'On track', L1: 'Quick look', L2: 'Bonk it', L3: 'Take the wheel' },
-  flow: 'On track → L1 Quick look → L2 Bonk it → L3 Take the wheel',
+  formula: 'Tasks = On track + Waiting on you + L1 + L2',
+  stage: { working: 'On track', waiting: 'Waiting on you', L1: 'Quick look', L2: 'Bonk it' },
+  waitingCount: 'Waiting',
+  flow: 'On track → L1 Quick look → L2 Bonk it',
+  guide: (n: number, m: number) =>
+    `L1 starts at ${n} ${n === 1 ? 'tool failure' : 'consecutive tool failures'} or ${m} min quiet after an activity check. L2 doubles each threshold. Both can ping the coordinator.`,
+  waitingGuide: 'Waiting on you means Orca needs an approval or reply. No alert or ping is sent.',
+  circuitBreaker:
+    'The coordinator or workflow decides when to escalate to L3. Use Orca’s Needs you card only if two rounds fail to resolve the issue, requirements conflict, a decision is irreversible or high-risk, or a quota or authorization problem leaves no way forward.',
   showFlow: 'Escalation guide',
   clearFilter: 'Clear filter',
   noMatches: 'No workers at this stage',
@@ -32,8 +38,8 @@ const en = {
     storage: 'Unable to save health data',
     scan: 'Workspace scan unavailable'
   },
-  notification: 'L3 Take the wheel · Needs you',
-  notificationBody: 'Open Control Tower to check the prompt or service outage.',
+  notification: 'L2 Bonk it · Control Tower',
+  notificationBody: 'Open Live to check recent activity and see whether the coordinator was pinged.',
   retry: 'Retry worker',
   loading: 'Loading workers',
   empty: 'No active workers',
@@ -41,7 +47,7 @@ const en = {
   worker: 'Worker',
   chat: 'Chat',
   terminal: 'Terminal',
-  current: { L1: 'Watching', L2: 'Escalated', L3: 'Needs you' },
+  current: { L1: 'Watching', L2: 'Escalated' },
   wake: { L1: 'Ping coordinator', L2: 'Bonk via coordinator' },
   autoSent: (bot: string, n: number) => 'Auto-pinged ' + bot + ' (' + n + '/2)',
   manualSent: (bot: string) => 'You pinged ' + bot,
@@ -71,22 +77,22 @@ const en = {
   units: { d: 'd', h: 'h', m: 'm' },
   more: 'Show more',
   triggers: {
-    outage: 'The upstream service is rate-limited or unavailable',
-    human: 'This task needs a human decision',
+    human: 'Orca is waiting for your approval or reply.',
     failures: (n: number) => n + (n === 1 ? ' consecutive tool failure' : ' consecutive tool failures'),
     idle: (n: number, at: number) => n + ' min quiet (threshold ' + at + ' min)'
   },
   next: (n: number, m: number) => 'L2 after ' + n + ' consecutive failures or ' + m + ' min quiet.',
-  humanTrigger: 'L3 needs a human prompt, a rate limit or a service outage.',
   guidance: {
+    waiting: 'This is a normal pause. Open the task to respond when ready.',
     L1: 'Check progress first. A long chat task may still be running.',
-    L2: 'If stuck, ask another model family for a read-only second opinion.',
-    L3: 'Check the pending request or service before taking over.'
+    L2: 'If stuck, ask the coordinator to consider a read-only S4 review by another model family.'
   },
   workers: 'Copy task list',
   copyWorkers: 'Copy the command to list active tasks',
-  sessionQuery: 'Copy check cmd',
-  copyQuery: 'Copy a history query for manual review',
+  liveCheck: 'Copy live check',
+  copyLive: 'Copy the command to inspect recent local worktrees',
+  ask: 'Copy ask cmd',
+  copyAsk: 'Copy a follow-up command for this session',
   copied: 'Copied',
   manual: 'Select and copy the text below',
   copyError: 'Copy unavailable. Try again.',
@@ -158,8 +164,7 @@ const en = {
   cancel: 'Cancel',
   discard: 'Discard unsaved edits and reload the local file?',
   confirmReload: 'Reload',
-  prompt: 'What blocked progress and what remains unverified?',
-  keyword: 'failure'
+  prompt: 'What blocked progress and what remains unverified?'
 }
 export type Words = typeof en
 
@@ -175,9 +180,15 @@ const zh: Words = {
   healthy: (n) => n + ' 个任务顺畅干活',
   active: (n) => n + ' 个任务',
   total: (n) => '当前任务 ' + n,
-  formula: '任务总数 = 顺畅干活 + L1 + L2 + L3',
-  stage: { working: '顺畅干活', L1: '简单看看', L2: '他有问题，锤他', L3: '犯病了，赶紧接管下' },
-  flow: '顺畅干活 → L1 简单看看 → L2 他有问题，锤他 → L3 犯病了，赶紧接管下',
+  formula: '任务总数 = 顺畅干活 + 等你点一下 + L1 + L2',
+  stage: { working: '顺畅干活', waiting: '等你点一下', L1: '简单看看', L2: '他有问题，锤他' },
+  waitingCount: '等你点一下',
+  flow: '顺畅干活 → L1 简单看看 → L2 他有问题，锤他',
+  guide: (n, m) =>
+    `工具连续失败 ${n} 次，或核对活动后确认已静默 ${m} 分钟，触发 L1。L2 的两项阈值翻倍。两级都可以自动喊总控。`,
+  waitingGuide: '“等你点一下”表示 Orca 正在等你审批或回复，不会触发告警或唤醒总控。',
+  circuitBreaker:
+    'L3 熔断由总控或工作流判断。只有调整两轮仍未解决、需求相互矛盾、面临不可逆或高风险决策，或确认配额、授权问题已阻断所有可行方案时，才通过 Orca 原生 Needs you 卡片请负责人介入。',
   showFlow: '升级说明',
   clearFilter: '清除筛选',
   noMatches: '该阶段暂无任务',
@@ -188,8 +199,8 @@ const zh: Words = {
     storage: '无法保存运行状态',
     scan: '无法扫描工作区'
   },
-  notification: 'L3 犯病了，赶紧接管下 · 待接管',
-  notificationBody: '请打开调度塔，看看待处理的请求或上游服务。',
+  notification: 'L2 他有问题，锤他 · 调度塔',
+  notificationBody: '请到实时页查看任务的最新活动和总控唤醒状态。',
   retry: '重试连接',
   loading: '正在加载任务',
   empty: '暂无活跃任务',
@@ -197,7 +208,7 @@ const zh: Words = {
   worker: '执行任务',
   chat: '聊天',
   terminal: '终端',
-  current: { L1: '提醒中', L2: '提醒中', L3: '待接管' },
+  current: { L1: '提醒中', L2: '提醒中' },
   wake: { L1: '喊总控看看', L2: '叫总控来锤' },
   autoSent: (bot, n) => '已自动叫醒 ' + bot + '（第 ' + n + '/2 次）',
   manualSent: (bot) => '已手动叫醒 ' + bot,
@@ -227,22 +238,22 @@ const zh: Words = {
   units: { d: ' 天', h: ' 小时', m: ' 分钟' },
   more: '显示更多',
   triggers: {
-    outage: '上游服务限流或中断',
-    human: '任务正在等你做决定',
+    human: 'Orca 正在等你批准操作或回复问题。',
     failures: (n) => '工具连续失败 ' + n + ' 次',
     idle: (n, at) => '静默 ' + n + ' 分钟（阈值 ' + at + ' 分钟）'
   },
   next: (n, m) => '连续失败 ' + n + ' 次或静默 ' + m + ' 分钟就会升到 L2。',
-  humanTrigger: '遇到人工请求、上游限流或中断才升到 L3。',
   guidance: {
+    waiting: '这是正常等待。方便时打开任务处理即可。',
     L1: '先看看进度，聊天模式下的长任务可能还在干活。',
-    L2: '确认卡住后，让总控找另一家模型做只读复核。',
-    L3: '先核对待处理的请求或服务状态，再决定怎么接手。'
+    L2: '确认卡住后，请总控考虑通过 S4 找另一家模型做只读复核。'
   },
   workers: '复制任务清单',
   copyWorkers: '复制列出当前任务的命令',
-  sessionQuery: '复制排查命令',
-  copyQuery: '复制会话查询命令，供手动检查',
+  liveCheck: '复制实时状态',
+  copyLive: '复制查看本机近期工作区状态的命令',
+  ask: '复制追问命令',
+  copyAsk: '复制针对本次会话的追问命令',
   copied: '已复制',
   manual: '请选中并复制下方文本',
   copyError: '复制失败，请重试。',
@@ -307,22 +318,22 @@ const zh: Words = {
   cancel: '取消',
   discard: '放弃未保存的修改并重新读取本地文件？',
   confirmReload: '重新加载',
-  prompt: '是什么阻碍了进展，还有哪些事项未经验证？',
-  keyword: '失败'
+  prompt: '是什么阻碍了进展，还有哪些事项未经验证？'
 }
 export const messages: Record<Locale, Words> = { en, 'zh-CN': zh }
 
 export function statusBar(counts: Snapshot['counts'], locale: Locale) {
   const t = messages[locale]
-  const total = counts.working + counts.L1 + counts.L2 + counts.L3
-  const alerts = (['L3', 'L2', 'L1'] as const).filter((l) => counts[l]).map((l) => l + ':' + counts[l])
-  const text = alerts.length ? [t.active(total), ...alerts].join(' · ') : total ? t.healthy(total) : t.idle
-  const tone = counts.L3 ? 'danger' : alerts.length ? 'warning' : total ? 'success' : 'neutral'
+  const total = counts.working + counts.waiting + counts.L1 + counts.L2
+  const details = (['L2', 'L1'] as const).filter((l) => counts[l]).map((l) => l + ':' + counts[l])
+  if (!details.length && counts.waiting) details.push(t.waitingCount + ':' + counts.waiting)
+  const text = details.length ? [t.active(total), ...details].join(' · ') : total ? t.healthy(total) : t.idle
+  const tone = counts.L2 ? 'danger' : counts.L1 ? 'warning' : counts.waiting || !total ? 'neutral' : 'success'
   const breakdown = [
     t.stage.working + ' ' + counts.working,
+    t.stage.waiting + ' ' + counts.waiting,
     'L1:' + counts.L1,
-    'L2:' + counts.L2,
-    'L3:' + counts.L3
+    'L2:' + counts.L2
   ]
   const tooltip = t.active(total) + ' = ' + breakdown.join(' + ') + '\n' + t.flow
   return { id: 'health', text, tone, tooltip } as const

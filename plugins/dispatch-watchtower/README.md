@@ -1,7 +1,8 @@
 # Dispatch Watchtower
 
-Control Tower **0.3.0** checks session activity before escalating silence,
-pings the owning coordinator and shows remaining quota above the model routes. In **Auto**, opening the panel reports Orca's
+Control Tower **0.3.1** separates routine Orca prompts from L1 and L2 alerts.
+It checks session activity before escalating silence, pings the owning coordinator
+and shows remaining quota above the model routes. In **Auto**, opening the panel reports Orca's
 language to the worker. Chinese locales select Simplified Chinese and all other
 locales select English. The worker remembers the last reported locale between
 restarts and uses English before the first report. **中 / EN** sets an explicit
@@ -10,10 +11,12 @@ two languages differ, timestamps use a compact numeric clock because native
 relative times always follow Orca.
 
 The Live total counts each active worker once. Select a stage to filter the
-cards and select it again to see all workers. The status bar omits zero alert
-counts. Its tooltip shows the full breakdown. Each incident stays on its worker
-until recovery or retirement, then moves to **Settled alerts** at its last
-level. Clearing history leaves active alerts alone. Sessions filters up to
+cards and select it again to see all workers. The status bar shows the total
+and nonzero alert counts, L2 first. When there are no alerts it shows any
+waiting count. Its tooltip shows the full breakdown. **Settled alerts** records
+the last L1 or L2 level when an incident ends. Upgrading reclassifies old
+active L3 rows by Orca state and keeps historical **Settled · L3** entries.
+Clearing history leaves active alerts alone. Sessions filters up to
 50 recent local sessions by title, agent, branch or ID. See the
 [original feasibility probe](docs/PROBE.md) for producer coverage and evidence.
 
@@ -22,16 +25,26 @@ level. Clearing history leaves active alerts alone. Sessions filters up to
 | Stage | Default trigger | What to check |
 | --- | --- | --- |
 | On track / 顺畅干活 | Working below both thresholds | No intervention needed. |
+| Waiting on you / 等你点一下 | Orca reports `waiting` or `blocked` | Open the task to approve an action or reply when ready. |
 | L1 Quick look / 简单看看 | Two consecutive tool failures or 10 quiet minutes | Check live progress and isolate the first failure. |
 | L2 Bonk it / 他有问题，锤他 | Four failures or 20 quiet minutes | If stuck, consider a read-only S4 review by another model family. |
-| L3 Take the wheel / 犯病了，赶紧接管下 | Waiting, blocked or a structured HTTP 429 or 503 | Check the human prompt or service before deciding. |
+
+Waiting pauses the idle timer. It never pings a coordinator or triggers a desktop
+notification. Resuming or finishing a waiting task adds no settled alert.
+Only a new L2 alert can trigger a desktop notification (`notifyOwner`, off by default).
 
 `failureThreshold` and `idleMinutes` set L1. L2 doubles each. Before a new
 idle alert or escalation, the worker checks the latest 50 local sessions
 and the workspace's agent list. A newer matching timestamp moves the idle
 deadline. Missing history leaves the observed deadline in effect. A long
 chat task may still be running. Silence alone never authorizes an interruption.
-Only new L3 alerts can trigger desktop notifications (`notifyOwner`, off by default).
+
+**L3 circuit-breaking** is a decision for the coordinator or workflow.
+Use Orca's native **Needs you** card to involve the owner when two rounds
+of adjustments fail to converge, requirements conflict, a decision is
+irreversible or high-risk, or a confirmed quota or authorization problem
+leaves no way forward. Watchtower timers and tool status codes cannot
+establish any of these conditions.
 
 `autoWakeCoordinator` defaults to **true**. On entering L1 or escalating to L2,
 the trusted worker looks up local ownership via `orca worktree ps --since 7d`
@@ -44,8 +57,9 @@ matches and missing owners are skipped. The CLI comes from `ORCA_CLI_COMMAND`
 or `orca`. Both commands run without a shell with a 15-second timeout.
 
 The alert shows delivery, skips and errors. **Ping coordinator** and
-**Bonk via coordinator** work even with automation off. Both automatic and
-manual pings observe `wakeCooldownMinutes` (default 15, range 1–180) for
+**Bonk via coordinator** are available on L1 and L2 respectively, even with
+automation off. Both automatic and manual pings observe
+`wakeCooldownMinutes` (default 15, range 1–180) for
 the same worker and level. Each incident allows two automatic attempts,
 including uncertain timeouts. Recovery clears the incident. The message
 contains workspace, branch, short worker ID, reason, duration and guidance.
@@ -99,8 +113,10 @@ The [routing playbook](../../skills/orca-model-routing/SKILL.md) explains
 when to seek a second opinion. A streak cannot prove the same command
 failed twice. A numeric exit code, explicit error or success flag supplies the outcome.
 An unclassified completion counts as activity and leaves the last known
-failure count alone. A positive result resets the count. Channel faults
-never count as code failures. Hooks without a terminal ID are ignored because
+failure count alone. A positive result resets the count. HTTP 429 or 503
+in `agent.tool.after` can come from an endpoint under test. The HTTP code
+alone gives no evidence of a model outage and leaves the streak unchanged.
+An explicit tool failure still counts. Hooks without a terminal ID are ignored because
 they cannot be attributed reliably. Completion and workspace removal retire
 active rows. After restart, pane-only chat records need a fresh status event
 before appearing again. Native chat-mode delivery depends on the producer.
@@ -125,11 +141,19 @@ No provider connection settings are needed. Plugin storage mirrors slot IDs,
 enabled flags, tiers and agents. **Copy summary** includes the chosen models
 and omits notes. Check the destination before sharing a summary.
 
-**Copy task list** copies an active dispatch listing command. Use the listing to find
-the dispatch ID. **Copy check cmd** copies a command for the routing helper
-from the repository root, falling back to a search when there is no safe
-session ID. Running the helper's `ask` command yourself can send session
-context to a model. Check its destination and the session ID first.
+## Diagnostic commands
+
+| Tab | Button | Command copied |
+| --- | --- | --- |
+| Live | Copy task list / 复制任务清单 | `orca orchestration worker-list --terminal-state active --json` |
+| Live | Copy live check / 复制实时状态 | `orca worktree ps --since 1d --environment local` |
+| Sessions | Copy ask cmd / 复制追问命令 | `python3 ~/.agents/skills/orca-model-routing/scripts/ask_session.py ask "<sessionId>" "<prompt>"` |
+
+Live offers the two inspection commands on waiting and alert cards. In
+Sessions the ask button appears only for a valid session ID. A missing or
+invalid ID is rejected without searching other sessions. Running the copied
+ask command requires the helper installed at the path shown above and may
+send session context to a model. Check the destination and session ID first.
 
 The trusted Node worker uses a fixed clipboard writer on a Copy request
 (`pbcopy`, `wl-copy` or `clip.exe`). It sends text via standard input without

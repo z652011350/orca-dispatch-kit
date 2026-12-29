@@ -103,37 +103,83 @@ test('silence uses state start and the last tool activity, with exact future dea
   await tool('unstructured response')
   assert.equal((await snapshot()).counts.working, 1)
   await status({ state: 'waiting' })
-  assert.equal(assess((await snapshot()).workers[0], now + 900_000, limits({})).level, 'L3')
+  assert.deepEqual(assess((await snapshot()).workers[0], now + 1_800_000, limits({})), {
+    level: 'waiting',
+    trigger: 'human',
+    next: Infinity
+  })
 })
 
-test('thresholds and outage handling are independent, owner notifications are opt-in', async () => {
+test('only entering L2 notifies an opted-in owner, by silence or explicit failures', async () => {
   const host = await start(
     mockHost({ results, settings: { failureThreshold: 1, idleMinutes: 1, notifyOwner: true } })
   )
   await status({ mainAgent: { state: 'working', stateStartedAt: Date.now() - 125_000 } })
   assert.equal((await snapshot()).counts.L2, 1)
+  assert.equal(host.callsOf('notifications.show').length, 1)
   await tool({ ok: true })
   await tool({ ok: false })
   assert.equal((await snapshot()).counts.L1, 1)
+  assert.equal(host.callsOf('notifications.show').length, 1)
   await tool({ statusCode: 503, ok: false })
   await tool({ status: 429 })
   const data = await snapshot()
-  assert.equal(data.counts.L3, 1)
-  assert.equal(data.workers[0].failures, 0)
-  assert.equal(host.callsOf('notifications.show').length, 1)
+  assert.equal(data.counts.L2, 1)
+  assert.equal(data.workers[0].failures, 2)
+  assert.equal(host.callsOf('notifications.show').length, 2)
+  assert.match(JSON.stringify(host.callsOf('notifications.show')), /L2 Bonk it/)
   await tool({ ok: true })
   assert.equal((await snapshot()).counts.working, 1)
 })
 
-test('waiting, blocked and resumed are distinct from tool failures and deduplicated', async () => {
-  const host = await start()
-  await status({ state: 'blocked' })
-  await status({ state: 'waiting' })
-  assert.equal((await snapshot()).resolved.length, 0)
-  assert.equal((await snapshot()).workers.length, 1)
+test('HTTP status alone is activity, explicit tool results still control the streak', async () => {
+  const host = await start(mockHost({ results, settings: { notifyOwner: true } }))
+  await status()
+  await tool({ exitCode: 1 })
+  for (const field of ['statusCode', 'status', 'status_code']) {
+    for (const code of [429, 503]) await tool({ [field]: code })
+  }
+  const data = await snapshot()
+  assert.equal(data.counts.working, 1)
+  assert.equal(data.workers[0].failures, 1)
+  assert.equal(data.workers[0].wake, undefined)
+  await tool({ statusCode: 429, exitCode: 0 })
+  assert.equal((await snapshot()).workers[0].failures, 0)
+  assert.deepEqual((await snapshot()).resolved, [])
   assert.equal(host.callsOf('notifications.show').length, 0)
+})
+
+test('waiting and blocked pause monitoring without a ping, notification or recovery', async () => {
+  const calls: string[] = []
+  const host = await start(mockHost({ results, settings: { notifyOwner: true } }), async (_, args) => {
+    calls.push(args[0])
+    return ps
+  })
+  await worker.emit('workspace.created', {
+    workspaceId: 'work',
+    kind: 'worktree',
+    path: '/projects/demo',
+    branch: 'fix'
+  })
+  for (const state of ['blocked', 'waiting'] as const) {
+    await status({ state, mainAgent: { state, stateStartedAt: Date.now() - 1_800_000 } })
+    for (let i = 0; i < 4; i++) await tool({ exitCode: 1 })
+    const data = await snapshot()
+    assert.deepEqual(data.counts, { working: 0, waiting: 1, L1: 0, L2: 0 })
+    assert.equal(data.workers[0].level, 'waiting')
+    assert.equal(data.workers[0].wake, undefined)
+    const stale = await worker.request('worker.wake', { key: 'term', sessionId: 'session-demo', level: 'L1' })
+    assert.equal(stale.kind, 'stale')
+  }
   await status()
   assert.equal((await snapshot()).counts.working, 1)
+  assert.equal((await snapshot()).workers[0].failures, 0)
+  await status({ state: 'waiting' })
+  await status({ state: 'done' })
+  assert.deepEqual((await snapshot()).resolved, [])
+  assert.deepEqual(calls, [])
+  assert.equal(host.callsOf('notifications.show').length, 0)
+  assert.equal(host.callsOf('agent.listSessions').length, 0)
 })
 
 test('interleaved terminals, pane identification, workspace removal and session reuse', async () => {
@@ -231,14 +277,25 @@ test('history is requested on demand and excluded from storage and posts', async
   assert.ok(!host.calls.some((c) => c.method.startsWith('terminal.') || c.method === 'agent.resume'))
 })
 
-test('diagnostics build fixed commands and reject arbitrary session syntax', () => {
+test('live diagnostics stay local and session asks require a safe ID and the user-level helper', () => {
   assert.equal(
     diagnostic({ kind: 'workers', sessionId: null }),
     'orca orchestration worker-list --terminal-state active --json'
   )
-  assert.match(diagnostic({ kind: 'session', sessionId: 'id-1' }), /ask_session.py ask "id-1"/)
-  for (const sessionId of [null, '-flag', 'invalid "id"', 'line\nbreak', '$(demo)']) {
-    assert.match(diagnostic({ kind: 'session', sessionId }), /ask_session.py search "failure"/)
+  assert.equal(
+    diagnostic({ kind: 'live', sessionId: null }),
+    'orca worktree ps --since 1d --environment local'
+  )
+  for (const locale of ['en', 'zh-CN'] as const) {
+    for (const sessionId of ['x', 'orca_session_id:demo.1-2', 'a'.repeat(160)]) {
+      assert.equal(
+        diagnostic({ kind: 'session', sessionId }, locale),
+        `python3 ~/.agents/skills/orca-model-routing/scripts/ask_session.py ask "${sessionId}" "${messages[locale].prompt}"`
+      )
+    }
+  }
+  for (const sessionId of [null, '', '-flag', 'invalid "id"', 'line\nbreak', '$(demo)', 'a'.repeat(161)]) {
+    assert.throws(() => diagnostic({ kind: 'session', sessionId }), /Invalid session ID/)
   }
 })
 
@@ -281,9 +338,10 @@ test('unclassified output is activity only and silent thresholds stay bounded', 
 })
 
 test('resolved history stays bounded even as workspaces and workers finish', async () => {
-  await start()
+  await start(mockHost({ results, settings: { autoWakeCoordinator: false, failureThreshold: 1 } }))
   for (let i = 0; i < 27; i++) {
-    await status({ state: 'waiting', sessionId: `run-${i}` })
+    await status({ sessionId: `run-${i}` })
+    await tool({ exitCode: 1 })
     await status({ state: 'done', sessionId: `run-${i}` })
   }
   const data = await snapshot()
@@ -296,7 +354,7 @@ test('localized status totals include healthy workers, omit zeros and sort by ur
   assert.equal(resolveLocale('auto', 'zh-Hant'), 'zh-CN')
   assert.equal(resolveLocale('en', 'zh-CN'), 'en')
   assert.equal(resolveLocale('auto', 'fr'), 'en')
-  const counts = { working: 0, L1: 0, L2: 0, L3: 0 }
+  const counts = { working: 0, waiting: 0, L1: 0, L2: 0 }
   assert.equal(statusBar(counts, 'en').text, 'All quiet')
   assert.equal(statusBar(counts, 'zh-CN').text, '暂无任务')
   assert.equal(statusBar(counts, 'en').tone, 'neutral')
@@ -305,26 +363,31 @@ test('localized status totals include healthy workers, omit zeros and sort by ur
   assert.equal(statusBar(counts, 'zh-CN').text, '2 个任务顺畅干活')
   assert.equal(statusBar(counts, 'zh-CN').tone, 'success')
   counts.working = 1
+  counts.waiting = 1
+  assert.equal(statusBar(counts, 'en').text, '2 tasks · Waiting:1')
+  assert.equal(statusBar(counts, 'zh-CN').text, '2 个任务 · 等你点一下:1')
+  assert.equal(statusBar(counts, 'en').tone, 'neutral')
   counts.L1 = 1
-  assert.equal(statusBar(counts, 'zh-CN').text, '2 个任务 · L1:1')
+  assert.equal(statusBar(counts, 'zh-CN').text, '3 个任务 · L1:1')
   assert.equal(statusBar(counts, 'en').tone, 'warning')
-  counts.L3 = 1
-  assert.equal(statusBar(counts, 'en').text, '3 tasks · L3:1 · L1:1')
+  counts.L2 = 1
+  assert.equal(statusBar(counts, 'en').text, '4 tasks · L2:1 · L1:1')
   const bar = statusBar(counts, 'zh-CN')
   assert.equal(bar.tone, 'danger')
-  assert.match(bar.tooltip, /3 个任务 = 顺畅干活 1 \+ L1:1 \+ L2:0 \+ L3:1/)
-  assert.match(bar.tooltip, /简单看看.*他有问题，锤他.*犯病了，赶紧接管下/)
+  assert.match(bar.tooltip, /4 个任务 = 顺畅干活 1 \+ 等你点一下 1 \+ L1:1 \+ L2:1/)
+  assert.match(bar.tooltip, /简单看看.*他有问题，锤他/)
+  assert.ok(!bar.tooltip.includes('L3'))
 })
 
 test('panel reports auto locale for the bar, notifications and restarts', async () => {
   const host = await start(mockHost({ results, settings: { notifyOwner: true, language: 'auto' } }))
   await worker.request('watchtower.setLocale', { locale: 'zh-CN' })
-  await status({ state: 'blocked' })
-  assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /1 个任务 · L3:1/)
-  assert.match(JSON.stringify(host.callsOf('notifications.show')), /犯病了，赶紧接管下 · 待接管/)
+  await status({ receivedAt: Date.now() - 1_300_000 })
+  assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /1 个任务 · L2:1/)
+  assert.match(JSON.stringify(host.callsOf('notifications.show')), /L2 他有问题，锤他 · 调度塔/)
   await worker.deactivate()
   await start(host)
-  assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /1 个任务 · L3:1/)
+  assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /1 个任务 · L2:1/)
   assert.equal(host.callsOf('notifications.show').length, 1)
 })
 
@@ -352,15 +415,16 @@ test('workspace labels, UUID tags and severity order survive transitions and cle
   const data = await snapshot()
   assert.deepEqual(
     data.workers.map((w) => w.level),
-    ['L3', 'L2', 'L1', 'working', 'working']
+    ['L2', 'L1', 'waiting', 'working', 'working']
   )
   assert.deepEqual(
     data.workers.slice(-2).map((w) => w.terminalId),
     ['recent', 'old']
   )
-  assert.equal(data.workers[0].name, 'repo / feature')
-  assert.equal(data.workers[0].tag, '9e5c9f')
-  assert.equal(data.workers[0].runtime, 'chat')
+  assert.equal(data.workers[2].name, 'repo / feature')
+  assert.equal(data.workers[2].tag, '9e5c9f')
+  assert.equal(data.workers[2].runtime, 'chat')
+  await status({ ...chat, mainAgent: { state: 'working', stateStartedAt: now - 660_000 } })
   await status({ ...chat, state: 'done' })
   const resolved = (await snapshot()).resolved
   assert.equal(resolved.length, 1)
@@ -370,6 +434,45 @@ test('workspace labels, UUID tags and severity order survive transitions and cle
   assert.deepEqual(cleared.resolved, [])
   assert.equal(cleared.counts.L2, 1)
   assert.equal(cleared.counts.L1, 1)
+})
+
+test('reload migrates active L3 records by state and preserves settled L3 history', async () => {
+  const now = Date.now()
+  const workers = ['working', 'waiting', 'blocked'].map((state) => ({
+    terminalId: state,
+    sessionId: state,
+    paneKey: state,
+    workspaceId: null,
+    workspaceListId: null,
+    level: 'L3',
+    state,
+    stateStartedAt: now,
+    lastActivity: now,
+    failures: 0,
+    outage: true,
+    wake: { count: 1, last: {}, status: { kind: 'pending' } }
+  }))
+  const resolved = [{ level: 'L3', name: 'Archive', tag: 'old', runtime: 'chat', at: now - 1000 }]
+  const host = await start(
+    mockHost({
+      results,
+      settings: { notifyOwner: true },
+      storage: { 'tower.v1': { workers, resolved } }
+    })
+  )
+  const data = await snapshot()
+  assert.deepEqual(data.counts, { working: 1, waiting: 2, L1: 0, L2: 0 })
+  for (const row of data.workers) {
+    assert.equal(row.level, row.state === 'working' ? 'working' : 'waiting')
+    assert.equal(row.wake, undefined)
+  }
+  assert.deepEqual(data.resolved, resolved)
+  assert.ok(!JSON.stringify(host.data().storage).includes('outage'))
+  assert.equal(host.callsOf('notifications.show').length, 0)
+  await worker.deactivate()
+  await start(host)
+  assert.deepEqual((await snapshot()).resolved, resolved)
+  assert.deepEqual((await snapshot()).counts, data.counts)
 })
 
 test('explicit language wins over native locale and stale v0.1 alerts stay out of active status', async () => {
@@ -397,7 +500,7 @@ test('explicit language wins over native locale and stale v0.1 alerts stay out o
 test('pane-only sessions require a fresh status after restart and never create phantom recoveries', async () => {
   const host = await start()
   await status({ terminalId: undefined, state: 'blocked' })
-  assert.equal((await snapshot()).counts.L3, 1)
+  assert.equal((await snapshot()).counts.waiting, 1)
   await worker.deactivate()
   await start(host)
   assert.equal((await snapshot()).workers.length, 0)
@@ -578,6 +681,30 @@ test('a late discovery cannot send or resurrect a resolved incident', async () =
   await worker.request('tower.clearResolved')
   assert.deepEqual(calls, ['worktree'])
   assert.equal((await snapshot()).workers[0].wake, undefined)
+})
+
+test('a prompt cancels a pending ping and settles only the preceding alert', async () => {
+  let finish!: (listing: string) => void
+  const discovery = new Promise<string>((resolve) => {
+    finish = resolve
+  })
+  const calls: string[] = []
+  await start(mockHost({ results }), async (_, args) => {
+    calls.push(args[0])
+    return discovery
+  })
+  await demo()
+  assert.equal((await snapshot()).workers[0].wake?.status.kind, 'pending')
+  await status({ state: 'blocked' })
+  finish(ps)
+  await status()
+  const data = await snapshot()
+  assert.deepEqual(
+    data.resolved.map((row) => row.level),
+    ['L1']
+  )
+  assert.equal(data.workers[0].wake, undefined)
+  assert.deepEqual(calls, ['worktree'])
 })
 
 test('a manual request never contacts a bot home even with an owner-shaped prompt', async () => {

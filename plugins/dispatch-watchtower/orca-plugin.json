@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "dispatch-watchtower",
   "name": "Dispatch Watchtower",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Track worker health, ping owning coordinators via the local CLI, check quota with Python and edit local model routing. Uses the clipboard on request.",
   "engines": { "orca": ">=1.4.323" },
   "execution": "trusted-worker",
@@ -63,7 +63,8 @@
       },
       {
         "key": "notifyOwner",
-        "title": "Notify on new L3 alerts / 新增 L3 时发送桌面通知",
+        "title": "Notify on new L2 alerts / 新增 L2 时发送桌面通知",
+        "description": "Notify only when a task enters L2. Approval and reply prompts stay quiet. / 仅在任务进入 L2 时发送桌面通知，等待审批或回复时不通知。",
         "type": "boolean", "default": false
       }
     ]

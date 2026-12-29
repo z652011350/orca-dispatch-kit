@@ -20,6 +20,31 @@ const requests = { 'quota.get': quota(55) }
 
 export default defineCheck({
   empty: { results, requests },
+  waiting: {
+    results,
+    requests,
+    settings: { language: 'zh-CN', notifyOwner: true },
+    storage: {
+      'tower.v1': {
+        workers: [
+          {
+            terminalId: 'approval',
+            paneKey: 'approval',
+            sessionId: 'session-demo',
+            workspaceId: null,
+            workspaceListId: null,
+            state: 'blocked',
+            level: 'L3',
+            outage: true,
+            failures: 0,
+            stateStartedAt: now - 1_500_000,
+            lastActivity: now - 1_500_000
+          }
+        ],
+        resolved: [{ level: 'L3', at: now - 1_800_000, name: 'Review', tag: 'past', runtime: 'chat' }]
+      }
+    }
+  },
   busy: {
     requests,
     settings: { autoWakeCoordinator: false },
@@ -114,6 +139,15 @@ export default defineCheck({
             agent: 'pi',
             branch: 'demo',
             updatedAt: now - 820_000,
+            running: false
+          },
+          {
+            ...metadata,
+            sessionId: 'unsupported id',
+            title: 'Metadata only',
+            agent: 'codex',
+            branch: null,
+            updatedAt: now - 900_000,
             running: false
           }
         ]
