@@ -37,6 +37,35 @@ export default defineCheck({
       }
     }
   },
+  chinese: {
+    settings: { language: 'zh-CN' },
+    results: {
+      ...results,
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'work',
+            name: 'project',
+            kind: 'worktree',
+            path: 'demo/project',
+            branch: 'feature/long-branch-name-for-the-sidebar',
+            hostId: 'local'
+          }
+        ],
+        truncated: false
+      },
+      'agents.list': {
+        agents: [
+          {
+            ...terminal,
+            terminalId: 'structured-agent-session-9e5c9f00-0000-4000-8000-000000000000',
+            state: 'working',
+            stateStartedAt: now - 540_000
+          }
+        ]
+      }
+    }
+  },
   sessions: {
     persisted,
     results: {

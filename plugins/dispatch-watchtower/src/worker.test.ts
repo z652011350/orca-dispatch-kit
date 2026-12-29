@@ -2,6 +2,7 @@ import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 
 import type { JsonValue, PluginEvents } from 'orca/worker'
 import { diagnostic } from './diagnostics'
 import { assess, limits } from './health'
+import { messages, resolveLocale, statusBar, triggerText } from './i18n'
 import * as main from './worker'
 
 const results = {
@@ -58,12 +59,12 @@ test('consecutive failures cross L1 and L2 once each, success resets, done retir
   await tool({ success: false })
   await tool({ exit_code: 2, stderr: 'discard' })
   const stalled = await snapshot()
-  assert.deepEqual(
-    stalled.alerts.map((a) => a.level),
-    ['L2', 'L1']
-  )
+  assert.deepEqual(stalled.resolved, [])
+  assert.equal(stalled.workers.length, 1)
+  assert.equal(stalled.workers[0].level, 'L2')
+  assert.equal(triggerText(messages.en, stalled.workers[0], stalled.limits), '4 consecutive tool failures')
   assert.equal(stalled.counts.L2, 1)
-  assert.ok(JSON.stringify(host.callsOf('statusBar.update')).includes('Working 0 · L1 0 · L2 1 · L3 0'))
+  assert.ok(JSON.stringify(host.callsOf('statusBar.update')).includes('1 active · L2:1'))
   assert.equal(host.callsOf('notifications.show').length, 0)
   assert.ok(!JSON.stringify(host.data().storage).includes('discard'))
   await tool({ exitCode: 0 })
@@ -72,7 +73,10 @@ test('consecutive failures cross L1 and L2 once each, success resets, done retir
   assert.equal(recovered.level, 'working')
   await status({ state: 'done' })
   assert.equal((await snapshot()).workers.length, 0)
-  assert.equal((await snapshot()).alerts.length, 2)
+  assert.deepEqual(
+    (await snapshot()).resolved.map((row) => row.level),
+    ['L2']
+  )
   assert.equal(worker.posts.at(-1)?.event, 'tower.changed')
 })
 
@@ -82,7 +86,11 @@ test('silence uses state start and the last tool activity, with exact future dea
   await status({ mainAgent: { state: 'working', stateStartedAt: now - 305_000 } })
   const first = await snapshot()
   assert.equal(first.counts.L1, 1)
-  assert.match(first.alerts[0].reason, /5 min/)
+  assert.match(triggerText(messages.en, first.workers[0], first.limits, now), /5 min/)
+  assert.equal(
+    triggerText(messages['zh-CN'], first.workers[0], first.limits, now + 240000),
+    '静默 9 分钟（阈值 5 分钟）'
+  )
   const next = assess(first.workers[0], now, limits({})).next
   assert.equal(next, now + 295_000)
   assert.equal(assess(first.workers[0], next, limits({})).level, 'L2')
@@ -115,7 +123,8 @@ test('waiting, blocked and resumed are distinct from tool failures and deduplica
   const host = await start()
   await status({ state: 'blocked' })
   await status({ state: 'waiting' })
-  assert.equal((await snapshot()).alerts.length, 1)
+  assert.equal((await snapshot()).resolved.length, 0)
+  assert.equal((await snapshot()).workers.length, 1)
   assert.equal(host.callsOf('notifications.show').length, 0)
   await status()
   assert.equal((await snapshot()).counts.working, 1)
@@ -132,7 +141,7 @@ test('interleaved terminals, pane identification, workspace removal and session 
   })
   await status({ terminalId: undefined, workspaceListId: 'list' })
   await status({ workspaceListId: 'list' })
-  assert.equal((await snapshot()).workers[0].name, 'feature · term')
+  assert.equal((await snapshot()).workers[0].name, 'demo / feature')
   await tool({ ok: false })
   await tool({ ok: false }, 'second')
   await worker.hooks.fire('agent.tool.after', {
@@ -182,7 +191,8 @@ test('restart restores counters, reconciles with agents.list and never replays a
   })
   await start(host)
   assert.equal((await snapshot()).workers[0].failures, 2)
-  assert.equal((await snapshot()).alerts.length, 1)
+  assert.equal((await snapshot()).resolved.length, 0)
+  assert.equal((await snapshot()).workers.length, 1)
   assert.deepEqual(host.callsOf('agents.list'), [{ workspaceId: 'list' }])
 })
 
@@ -245,11 +255,13 @@ test('late completion from an old session does not retire the replacement', asyn
   const host = await start()
   await status()
   await status({ sessionId: 'next', title: 'Transient title' })
-  await status({ state: 'done' })
+  await status({ state: 'done', title: 'Retired' })
   const data = await snapshot()
   assert.equal(data.workers[0].name, 'Transient title')
   assert.equal(data.workers[0].sessionId, 'next')
   assert.ok(!JSON.stringify(host.data().storage).includes('Transient title'))
+  await status({ sessionId: 'another' })
+  assert.equal((await snapshot()).workers[0].name, '')
 })
 
 test('unclassified output is activity only and silent thresholds stay bounded', async () => {
@@ -262,14 +274,128 @@ test('unclassified output is activity only and silent thresholds stay bounded', 
   assert.deepEqual(limits({ failureThreshold: 0, idleMinutes: -1 }), limits({}))
 })
 
-test('the feed stays bounded even as workspaces and workers finish', async () => {
+test('resolved history stays bounded even as workspaces and workers finish', async () => {
   await start()
   for (let i = 0; i < 27; i++) {
     await status({ state: 'waiting', sessionId: `run-${i}` })
     await status({ state: 'done', sessionId: `run-${i}` })
   }
   const data = await snapshot()
-  assert.equal(data.alerts.length, 25)
-  assert.equal(data.alerts[0].sessionId, 'run-26')
-  assert.equal(data.alerts.at(-1)?.sessionId, 'run-2')
+  assert.equal(data.resolved.length, 25)
+  assert.equal(data.resolved[0].tag, 'run26')
+  assert.equal(data.resolved.at(-1)?.tag, 'run2')
+})
+
+test('localized status totals include healthy workers, omit zeros and sort by urgency', () => {
+  assert.equal(resolveLocale('auto', 'zh-Hant'), 'zh-CN')
+  assert.equal(resolveLocale('en', 'zh-CN'), 'en')
+  assert.equal(resolveLocale('auto', 'fr'), 'en')
+  const counts = { working: 0, L1: 0, L2: 0, L3: 0 }
+  assert.equal(statusBar(counts, 'en').text, 'Idle')
+  assert.equal(statusBar(counts, 'zh-CN').text, '空闲')
+  assert.equal(statusBar(counts, 'en').tone, 'neutral')
+  counts.working = 2
+  assert.equal(statusBar(counts, 'en').text, '2 active · OK')
+  assert.equal(statusBar(counts, 'zh-CN').text, '运行 2 · 正常')
+  assert.equal(statusBar(counts, 'zh-CN').tone, 'success')
+  counts.working = 1
+  counts.L1 = 1
+  assert.equal(statusBar(counts, 'zh-CN').text, '2 活跃 · L1:1')
+  assert.equal(statusBar(counts, 'en').tone, 'warning')
+  counts.L3 = 1
+  assert.equal(statusBar(counts, 'en').text, '3 active · L3:1 · L1:1')
+  const bar = statusBar(counts, 'zh-CN')
+  assert.equal(bar.tone, 'danger')
+  assert.match(bar.tooltip, /3 活跃 = 正常 1 \+ L1:1 \+ L2:0 \+ L3:1/)
+  assert.match(bar.tooltip, /协调者自查.*异构二诊.*人工决策/)
+})
+
+test('panel reports auto locale for the bar, notifications and restarts', async () => {
+  const host = await start(mockHost({ results, settings: { notifyOwner: true, language: 'auto' } }))
+  await worker.request('watchtower.setLocale', { locale: 'zh-CN' })
+  await status({ state: 'blocked' })
+  assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /1 活跃 · L3:1/)
+  assert.match(JSON.stringify(host.callsOf('notifications.show')), /需要人工拍板/)
+  await worker.deactivate()
+  await start(host)
+  assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /1 活跃 · L3:1/)
+  assert.equal(host.callsOf('notifications.show').length, 1)
+})
+
+test('workspace labels, UUID tags and severity order survive transitions and clearing history', async () => {
+  await start()
+  await worker.emit('workspace.created', {
+    workspaceId: 'work',
+    workspaceListId: 'list',
+    kind: 'worktree',
+    path: 'demo/repo',
+    branch: 'feature'
+  })
+  const id = '9e5c9f00-0000-4000-8000-000000000000'
+  const chat = { paneKey: 'structured-agent-session-' + id, sessionId: id, terminalId: undefined }
+  const now = Date.now()
+  for (const [terminalId, age] of [
+    ['old', 3000],
+    ['recent', 1000],
+    ['l1', 360000],
+    ['l2', 700000]
+  ] as const) {
+    await status({ terminalId, paneKey: terminalId, sessionId: terminalId, receivedAt: now - age })
+  }
+  await status({ ...chat, state: 'waiting' })
+  const data = await snapshot()
+  assert.deepEqual(
+    data.workers.map((w) => w.level),
+    ['L3', 'L2', 'L1', 'working', 'working']
+  )
+  assert.deepEqual(
+    data.workers.slice(-2).map((w) => w.terminalId),
+    ['recent', 'old']
+  )
+  assert.equal(data.workers[0].name, 'repo / feature')
+  assert.equal(data.workers[0].tag, '9e5c9f')
+  assert.equal(data.workers[0].runtime, 'chat')
+  await status({ ...chat, state: 'done' })
+  const resolved = (await snapshot()).resolved
+  assert.equal(resolved.length, 1)
+  assert.equal(resolved[0].name, 'repo / feature')
+  assert.equal(resolved[0].tag, '9e5c9f')
+  const cleared = await worker.request('tower.clearResolved')
+  assert.deepEqual(cleared.resolved, [])
+  assert.equal(cleared.counts.L2, 1)
+  assert.equal(cleared.counts.L1, 1)
+})
+
+test('explicit language wins over native locale and stale v0.1 alerts stay out of active status', async () => {
+  const host = await start(
+    mockHost({
+      results,
+      settings: { language: 'zh-CN' },
+      storage: {
+        'tower.v1': {
+          workers: [],
+          alerts: [{ at: 1, worker: 'term', level: 'L1', sessionId: 'former', reason: 'stale' }]
+        }
+      }
+    })
+  )
+  await worker.request('watchtower.setLocale', { locale: 'en' })
+  assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /空闲/)
+  assert.deepEqual(
+    (await snapshot()).resolved.map((r) => r.tag),
+    ['former']
+  )
+  assert.ok(!JSON.stringify(host.data().storage).includes('stale'))
+})
+
+test('pane-only sessions require a fresh status after restart and never create phantom recoveries', async () => {
+  const host = await start()
+  await status({ terminalId: undefined, state: 'blocked' })
+  assert.equal((await snapshot()).counts.L3, 1)
+  await worker.deactivate()
+  await start(host)
+  assert.equal((await snapshot()).workers.length, 0)
+  assert.equal((await snapshot()).resolved.length, 0)
+  await status({ terminalId: undefined, state: 'working' })
+  assert.equal((await snapshot()).counts.working, 1)
 })

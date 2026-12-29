@@ -1,9 +1,8 @@
 import type { JsonValue, PluginEvents, PluginHooks } from 'orca/worker'
-import type { Level, Store, Worker } from './protocol'
+import type { Level, Limits, Store, Trigger, Worker } from './protocol'
 
 type Status = PluginEvents['agent.status.changed']
 type Tool = PluginHooks['agent.tool.after']['event']
-export type Limits = { failures: number; idleMs: number }
 export const rank = { working: 0, L1: 1, L2: 2, L3: 3 }
 
 export function limits(settings: Record<string, JsonValue>): Limits {
@@ -101,6 +100,7 @@ export function statusChanged(store: Store, event: Status) {
   worker.state = event.state
   worker.stateStartedAt = started
   worker.lastActivity = Math.max(started, worker.lastActivity)
+  return { worker, replaced: !!(newTerminal || newSession) }
 }
 
 export function toolFinished(store: Store, event: Tool, now: number) {
@@ -126,25 +126,19 @@ export function assess(
   limit: Limits
 ): {
   level: Level
-  reason: string
+  trigger: Trigger
   next: number
 } {
   if (worker.state !== 'working' || worker.outage) {
-    const reason = worker.outage ? 'Upstream rate limit or outage' : 'Waiting for a person'
-    return { level: 'L3', reason, next: Infinity }
+    return { level: 'L3', trigger: worker.outage ? 'outage' : 'human', next: Infinity }
   }
   const quiet = Math.max(0, now - worker.lastActivity)
   const failures = worker.failures / limit.failures
   const silence = quiet / limit.idleMs
   const score = Math.max(failures, silence)
   const level = score >= 2 ? 'L2' : score >= 1 ? 'L1' : 'working'
-  const reason =
-    failures >= silence
-      ? worker.failures === 1
-        ? 'One tool failure'
-        : `${worker.failures} consecutive tool failures`
-      : `${Math.floor(quiet / 60_000)} min without activity`
+  const trigger = failures >= silence ? 'failures' : 'idle'
   // Wake once at the next possible transition, even with the sidebar closed.
   const next = level === 'L2' ? Infinity : worker.lastActivity + (level === 'L1' ? 2 : 1) * limit.idleMs
-  return { level, reason, next }
+  return { level, trigger, next }
 }

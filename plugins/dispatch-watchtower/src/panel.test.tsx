@@ -1,12 +1,21 @@
 import { afterEach, assert, hostError, mockHost, mount, test, type TestPanel } from 'orca/testing'
 import * as panel from './panel'
+import { defaultRouting, type RoutingConfig } from './routing-schema'
 import type { Snapshot } from './protocol'
 
 let view: TestPanel | undefined
-afterEach(() => view?.unmount())
+afterEach(() => {
+  const current = view
+  view = undefined
+  current?.unmount()
+  assert.deepEqual(current?.errors, [])
+  assert.deepEqual(current?.warnings, [])
+  assert.deepEqual(current?.refusals, [])
+})
 const empty: Snapshot = {
   workers: [],
-  alerts: [],
+  resolved: [],
+  limits: { failures: 2, idleMs: 300000 },
   counts: { working: 0, L1: 0, L2: 0, L3: 0 },
   warning: ''
 }
@@ -15,16 +24,20 @@ test('live push, one-click diagnostic requests and manual copy fallback', async 
   const host = mockHost({
     requests: {
       'tower.snapshot': empty,
+      'watchtower.setLocale': ({ locale }) => ({ locale }),
       'diagnostic.copy': ({ kind }) => ({ copied: kind === 'workers', command: 'read-only diagnostic' })
     }
   })
   view = await mount(panel, { host })
-  assert.ok(view.find({ label: 'No active terminals' }))
+  assert.ok(view.find({ label: 'No active workers' }))
   const now = Date.now()
   await view.post('tower.changed', {
     workers: [
       {
         name: 'Build',
+        tag: 'past',
+        runtime: 'terminal',
+        trigger: 'failures',
         terminalId: 'term',
         paneKey: 'pane',
         sessionId: 'past',
@@ -40,12 +53,13 @@ test('live push, one-click diagnostic requests and manual copy fallback', async 
     ],
     counts: { ...empty.counts, L1: 1 },
     warning: '',
-    alerts: [{ level: 'L1', at: now, worker: 'term', sessionId: 'past', reason: 'Two failures' }]
+    limits: empty.limits,
+    resolved: []
   })
   assert.ok(view.find({ text: 'Build' }))
-  assert.ok(view.find({ text: 'Two failures' }))
+  assert.ok(view.find({ text: '2 consecutive tool failures' }))
   await view.press({ text: 'Workers' })
-  assert.ok(view.find({ text: 'Command copied' }))
+  assert.ok(view.find({ text: 'Copied' }))
   await view.press({ text: 'Session query' })
   assert.equal(view.find({ type: 'CodeView' })?.props.code, 'read-only diagnostic')
   assert.deepEqual(view.errors, [])
@@ -57,6 +71,7 @@ test('sessions tab loads on demand and filters by title, agent, branch or ID', a
   const host = mockHost({
     requests: {
       'tower.snapshot': empty,
+      'watchtower.setLocale': ({ locale }) => ({ locale }),
       'sessions.list': {
         truncated: false,
         sessions: [
@@ -81,7 +96,7 @@ test('sessions tab loads on demand and filters by title, agent, branch or ID', a
     }
   })
   view = await mount(panel, { host })
-  assert.equal(host.callsOf('plugin.request').length, 1)
+  assert.ok(!JSON.stringify(host.callsOf('plugin.request')).includes('sessions.list'))
   await view.select({ label: 'View' }, 'sessions')
   assert.ok(view.find({ text: 'Review plan' }))
   for (const filter of ['验收', 'PI', 'past-b']) {
@@ -102,6 +117,7 @@ test('unavailable session history leaves monitoring accessible', async () => {
     host: mockHost({
       requests: {
         'tower.snapshot': empty,
+        'watchtower.setLocale': ({ locale }) => ({ locale }),
         'sessions.list': () => {
           throw hostError('unavailable')
         }
@@ -111,6 +127,168 @@ test('unavailable session history leaves monitoring accessible', async () => {
   await view.select({ label: 'View' }, 'sessions')
   assert.ok(view.find({ type: 'Callout' }))
   await view.select({ label: 'View' }, 'live')
-  assert.ok(view.find({ text: 'No recent alerts' }))
+  assert.ok(view.find({ label: 'No active workers' }))
   assert.deepEqual(view.errors, [])
+})
+
+test('native Chinese, compact worker labels, stage filters and muted recovered history', async () => {
+  const now = Date.now()
+  const id = '9e5c9f00-0000-4000-8000-000000000000'
+  const base = {
+    terminalId: null,
+    sessionId: id,
+    paneKey: 'structured-agent-session-' + id,
+    state: 'working',
+    stateStartedAt: now,
+    workspaceId: null,
+    workspaceListId: null,
+    outage: false,
+    failures: 2,
+    lastActivity: now,
+    runtime: 'chat',
+    tag: '9e5c9f',
+    name: 'demo / build',
+    level: 'L1',
+    trigger: 'failures'
+  } as const
+  const data: Snapshot = {
+    ...empty,
+    workers: [
+      base,
+      {
+        ...base,
+        sessionId: 'other',
+        paneKey: 'other',
+        name: 'demo / review',
+        runtime: 'terminal',
+        level: 'working',
+        tag: 'other',
+        failures: 0
+      }
+    ],
+    counts: { ...empty.counts, working: 1, L1: 1 },
+    resolved: [{ level: 'L1', name: 'demo / archive', tag: 'old', at: now, runtime: 'terminal' }]
+  }
+  const host = mockHost({
+    settings: { language: 'auto' },
+    requests: {
+      'tower.snapshot': data,
+      'watchtower.setLocale': ({ locale }) => ({ locale }),
+      'tower.clearResolved': { ...data, resolved: [] }
+    }
+  })
+  view = await mount(panel, { host, locale: 'zh-TW' })
+  assert.match(JSON.stringify(host.callsOf('plugin.request')), /zh-CN/)
+  assert.ok(view.find({ text: '当前活跃 2' }))
+  assert.ok(view.find({ text: '连续 2 次工具失败' }))
+  assert.ok(view.find({ text: /连续失败 4 次或静默 10 分钟/ }))
+  assert.equal(view.find({ text: 'demo / build' })?.props.truncate, true)
+  assert.ok(view.find({ text: '#9e5c9f' }))
+  assert.ok(view.find({ type: 'RelativeTime' }))
+  assert.ok(!JSON.stringify(view.tree()).includes('structured-agent-session-'))
+  assert.equal(view.findAll({ type: 'Callout' }).length, 1)
+  assert.equal(view.findAll({ type: 'ListItem' }).length, 4)
+  await view.press({ type: 'ListItem', text: /轻纠偏/ })
+  assert.equal(view.find({ text: 'demo / review' }), null)
+  await view.press({ type: 'ListItem', text: /轻纠偏/ })
+  assert.ok(view.find({ text: 'demo / review' }))
+  assert.equal(view.find({ type: 'Text', text: /demo \/ archive/ }), null)
+  await view.toggle({ type: 'Collapsible', label: /历史告警/ })
+  assert.ok(view.find({ type: 'Text', text: /demo \/ archive/ }))
+  assert.equal(view.find({ type: 'Badge', text: /已恢复/ })?.props.tone, 'neutral')
+  await view.press({ text: '清空已恢复' })
+  assert.equal(view.find({ type: 'Text', text: /demo \/ archive/ }), null)
+  await view.press({ text: '中 / EN' })
+  assert.equal(host.data().settings.language, 'en')
+  assert.ok(view.find({ text: '2 Active' }))
+  assert.ok(view.find({ text: '2 consecutive tool failures' }))
+  assert.equal(view.find({ type: 'RelativeTime' }), null)
+  await view.press({ text: '中 / EN' })
+  assert.equal(host.data().settings.language, 'zh-CN')
+})
+
+test('routing edits both routes, tiers and enabled status, preserves drafts, copies and resets', async () => {
+  const initial = {
+    config: defaultRouting(),
+    saved: false,
+    mirrored: true,
+    path: '~/.config/orca-dispatch-kit/routing.json',
+    models: ['demo/model-a']
+  }
+  const saves: RoutingConfig[] = []
+  const host = mockHost({
+    settings: { language: 'en' },
+    requests: {
+      'tower.snapshot': empty,
+      'watchtower.getRouting': initial,
+      'watchtower.saveRouting': ({ config }) => {
+        saves.push(config)
+        return { ...initial, config, saved: true }
+      },
+      'watchtower.resetRouting': { ...initial, saved: true },
+      'watchtower.copyRouting': { copied: false, command: 'summary' }
+    }
+  })
+  view = await mount(panel, { host })
+  assert.ok(!JSON.stringify(host.calls).includes('watchtower.getRouting'))
+  await view.select({ label: 'View' }, 'routing')
+  assert.equal(view.findAll({ type: 'Button', text: /^Edit S/ }).length, 5)
+  assert.match(JSON.stringify(view.tree()), /orca-dispatch-kit\/routing.json/)
+  await view.press({ text: 'Edit S2' })
+  await view.select({ label: 'Primary · Agent' }, 'pi')
+  await view.select({ label: 'Primary · Local Pi models' }, 'demo/model-a')
+  await view.select({ label: 'Primary · Effort' }, 'ultra')
+  await view.select({ label: 'Fallback · Agent' }, 'claude')
+  await view.type({ label: 'Fallback · Model' }, 'manual-id')
+  await view.toggle({ type: 'Switch', label: 'Enabled' })
+  await view.toggle({ type: 'Checkbox', label: 'T0' })
+  await view.type({ label: 'Notes' }, 'review')
+  await view.select({ label: 'View' }, 'live')
+  await view.select({ label: 'View' }, 'routing')
+  await view.press({ text: 'Save' })
+  assert.deepEqual(saves[0].slots.S2, {
+    enabled: false,
+    tiers: ['T0', 'T1', 'T2', 'T3'],
+    primary: { agent: 'pi', model: 'demo/model-a', effort: 'ultra' },
+    fallback: { agent: 'claude', model: 'manual-id', effort: 'high' },
+    notes: 'review'
+  })
+  await view.press({ text: 'Copy summary' })
+  assert.match(String(view.find({ type: 'CodeView' })?.props.code), /S2 Heavy Engineering.*demo\/model-a/)
+  await view.press({ text: 'Reset' })
+  assert.equal(view.valueOf({ label: 'Primary · Agent' }), 'pi')
+  await view.press({ text: 'Reset all' })
+  assert.equal(view.valueOf({ label: 'Primary · Agent' }), 'codex')
+})
+
+test('routing conflict retains the draft and reload requires explicit confirmation', async () => {
+  const host = mockHost({
+    settings: { language: 'zh-CN' },
+    requests: {
+      'tower.snapshot': empty,
+      'watchtower.getRouting': {
+        config: defaultRouting(),
+        saved: true,
+        mirrored: true,
+        path: 'routing.json',
+        models: []
+      },
+      'watchtower.saveRouting': () => {
+        throw hostError('conflict')
+      }
+    }
+  })
+  view = await mount(panel, { host })
+  await view.select({ label: '视图' }, 'routing')
+  await view.press({ text: '编辑 S3' })
+  await view.type({ label: '备注' }, '草稿')
+  await view.press({ text: '保存' })
+  assert.ok(view.find({ type: 'Text', text: /本地文件已变更/ }))
+  assert.equal(view.valueOf({ label: '备注' }), '草稿')
+  await view.press({ label: '重新读取路由文件' })
+  await view.press({ text: '取消' })
+  assert.equal(view.valueOf({ label: '备注' }), '草稿')
+  await view.press({ label: '重新读取路由文件' })
+  await view.press({ text: '重新加载' })
+  assert.equal(view.valueOf({ label: '备注' }), '')
 })

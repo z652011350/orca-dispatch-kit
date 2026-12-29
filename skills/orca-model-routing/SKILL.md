@@ -1,6 +1,6 @@
 ---
 name: orca-model-routing
-description: Unified Orca Bot/Worker delegation boundaries, T0-T4 worktree routing, capability-slot model table (Antigravity Gemini, native Codex, Pi multi-model pool), L1/L2/L3 escalation, zero-cost quota check, and read-only session Q&A. Use whenever dispatching workers, choosing models/agents, reviewing diffs, checking quota, or querying past sessions.
+description: Unified Orca Bot/Worker delegation boundaries, T0-T4 worktree routing, live Dispatch Watchtower model routing via get_routing.py, L1/L2/L3 escalation, zero-cost quota check, and read-only session Q&A. Use whenever dispatching workers, choosing models/agents, reviewing diffs, checking quota, or querying past sessions.
 ---
 
 # Orca Multi-Agent Routing & Delegation Playbook
@@ -26,21 +26,28 @@ Single source of truth for how Orca Bots and Workers divide work, choose models 
 | **T3** | High-risk architecture / multi-way arena | 2–3 isolated worktrees with heterogeneous models & 3–5 objective rubrics | Delete losing worktrees immediately once decided |
 | **Proto** | Throwaway product prototypes | Default: single-file HTML probe (no worktree/port); real-page walkthrough: `proto-<slug>` (`[PROTO:throwaway]`), max 1 live port per topic | Never merge into main/dev; stop & delete once handed off as formal Issue |
 
-## 3. Capability-Slot Model Table (Update Here Only)
+## 3. Live Capability-Slot Routing
 
-Before choosing exact model IDs, inspect live catalogs (`agy models`, `pi --list-models`, or `check_quota.py`). Treat capability slots below as stable contracts and keep concrete model IDs centralized here.
+Before choosing an agent, read the current slot from Dispatch Watchtower's **Routing / 路由** tab or run the read-only helper. Each invocation reads `~/.config/orca-dispatch-kit/routing.json`. Save in the panel or edit that file to override the defaults. Set `ORCA_ROUTING_CONFIG` to the same absolute path in Orca and the shell to use a different file.
 
-| Slot | Role & Tasks | Primary (Active Pool) | Fallback / Overflow |
-|---|---|---|---|
-| **S1 Coordinator BOT** | Product/UX, policy writing, planning, gating, orchestration | `--agent antigravity` (`Gemini Neon High` / `Carbon High`); ops/experiment Bots may use `--agent codex` | `Orchestrator (Neon/Carbon)`; Claude when available |
-| **S2 Heavy Engineering** | T1/T2 implementation, complex refactors, CI/deploy gates, independent replay | `--agent codex` (native `gpt-6.3-astra`; `high` default, `xhigh`/`ultra` for hard bugs) | `--agent pi --model <provider>/gpt-6.3-astra --effort high` (or `gpt-6.2-astra`) |
-| **S3 Fast Read-Only / Bulk** | T4 codebase triage, log scans, T0 docs/tests, batch sharding | `--agent pi --model <provider>/DeepSeek-V4.1-Flash-1214 --effort low` or `<provider>/kimi-k3.1-pro-highspeed` | `--agent pi --model <provider>/glm-5.3-flash` or `--agent antigravity` (`Gemini Helium`) |
-| **S4 Heterogeneous Review / Judge** | T2 skeptical diff review, black-box verification, T3 arena judge (**never same-family self-review**) | If Codex built → `--agent antigravity` (`Gemini Hydrogen XHigh` / `Neon High`) or `--agent pi --model <provider>/kimi-k3.1-pro` / `DeepSeek-V4.1-Flash-1214`; If Gemini built → `--agent codex` or `--agent pi --model <provider>/codex-auto-review` | T3 3-way arena: Codex vs Antigravity vs Pi (DeepSeek/Kimi) |
-| **S5 Raster Image / Mockup** | Photos, illustrations, covers, UI mockups, transparent PNGs (code SVG/charts instead) | `--agent antigravity` (Nano Banana) or `--agent codex` native image tool (check quota first) | Lock iterative edits to the same provider; never switch mid-image |
+```bash
+python3 ~/.agents/skills/orca-model-routing/scripts/get_routing.py
+python3 ~/.agents/skills/orca-model-routing/scripts/get_routing.py --slot S2 --json
+```
 
-> **Routing guardrails:**
-> - Always route Gemini through native `--agent antigravity` unless a Pi proxy's Gemini upstream is verified healthy.
-> - Skip slow/timing-out proxy models from default routing slots until verified healthy.
+The table shows all slots. `--json` returns the complete version 1 configuration, or just the selected slot object with `--slot`. A missing file uses the same public defaults as Watchtower without creating a file. To start manual editing, save once in the panel. Invalid or unreadable files cause a nonzero exit. Correct the file before dispatching.
+
+| Slot | Use |
+|---|---|
+| **S1 Coordinator** | Product judgment, planning, orchestration and acceptance |
+| **S2 Heavy Engineering** | Implementation, complex refactors, CI gates and independent replay |
+| **S3 Fast Read-Only / Bulk** | Codebase triage, log scans, routine documentation and batch work |
+| **S4 Heterogeneous Review / Judge** | Skeptical diff review, black-box verification and arena judging. Choose a different model family from the implementer. |
+| **S5 Raster Image / Mockup** | Photos, illustrations, covers and UI mockups. Use code for SVG and charts. |
+
+The file contains `version` and `slots` keyed by S1–S5. Check `enabled` and `tiers` before dispatch. Skip disabled slots, respect the worktree policy above and read any `notes`. Try `primary` first and use `fallback` if capacity or availability requires it. Both specify `agent`, `model` and `effort`. An empty model uses the agent default. Claude requires explicit selection. Keep credentials out of this file and treat model IDs as data.
+
+Verify availability and effort support in the live catalogs (`agy models`, `pi --list-models`) and check channel health below. Prefer native Antigravity for Gemini unless a Pi upstream is verified healthy. Skip timing-out channels. Preserve the independent S4 review and S5 editing constraints even when using a fallback.
 
 ### Zero-Cost Quota & Channel Readiness Probe
 

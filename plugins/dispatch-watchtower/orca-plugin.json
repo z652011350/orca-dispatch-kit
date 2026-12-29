@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "dispatch-watchtower",
   "name": "Dispatch Watchtower",
-  "version": "0.1.0",
-  "description": "Monitor terminal agent health, review escalations and browse local session metadata. Copy buttons use a system clipboard writer.",
+  "version": "0.2.0",
+  "description": "Monitor agent health, browse local sessions and edit local model routing. Uses a system clipboard writer on request.",
   "engines": { "orca": ">=1.4.323" },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -27,24 +27,32 @@
       { "id": "tower", "title": "Control Tower", "icon": "activity", "entry": "src/panel.tsx", "ui": "components" }
     ],
     "statusBarItems": [
-      { "id": "health", "icon": "activity", "text": "Watchtower", "tooltip": "Terminal agent health" }
+      { "id": "health", "icon": "activity", "text": "Watchtower", "tooltip": "Dispatch Watchtower" }
     ],
     "settings": [
       {
+        "key": "language",
+        "title": "Language / 语言",
+        "type": "string",
+        "enum": ["auto", "zh-CN", "en"],
+        "enumLabels": ["Auto / 跟随 Orca", "简体中文", "English"],
+        "default": "auto"
+      },
+      {
         "key": "failureThreshold",
-        "title": "Consecutive tool failures for L1",
-        "description": "L2 starts at twice this count.",
+        "title": "Consecutive tool failures for L1 / L1 连续工具失败次数",
+        "description": "L2 starts at twice this count. / L2 阈值为该次数的两倍。",
         "type": "integer", "minimum": 1, "maximum": 20, "default": 2
       },
       {
         "key": "idleMinutes",
-        "title": "Minutes without activity for L1",
-        "description": "Working agents only. L2 starts after twice this interval.",
+        "title": "Minutes without activity for L1 / L1 静默分钟数",
+        "description": "Working agents only. L2 starts after twice this interval. / 仅适用于运行中任务，L2 时长翻倍。",
         "type": "integer", "minimum": 1, "maximum": 1440, "default": 5
       },
       {
         "key": "notifyOwner",
-        "title": "Show desktop notifications for new L3 alerts",
+        "title": "Notify on new L3 alerts / 新增 L3 时发送桌面通知",
         "type": "boolean", "default": false
       }
     ]

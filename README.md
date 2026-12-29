@@ -6,10 +6,12 @@ Multi-agent orchestration toolkit for [Orca](https://orca.stably.ai): unified Bo
 
 - [`skills/orca-model-routing/`](skills/orca-model-routing/SKILL.md)
   - `SKILL.md`: BOT vs Worker contract boundaries, T0–T4 worktree routing tiers, capability-slot model table (Antigravity Gemini, native Codex, Pi multi-model pool), 6-element Worker Brief contract, L1/L2/L3 escalation, and raster image guardrails.
+  - `scripts/get_routing.py` reads the five live capability slots from `~/.config/orca-dispatch-kit/routing.json` or returns the built-in defaults before the first save.
   - `scripts/check_quota.py`: Zero-token quota and channel readiness probe for Antigravity (`agy usage`), Codex (`codex app-server` `account/rateLimits/read`), and configured Pi providers.
   - `scripts/ask_session.py`: CJK-safe historical session search (`obelisk` SQL substring match) and non-mutating read-only session Q&A (native `pi --fork --no-session` for Pi sessions, bounded `obelisk` transcript audit for others).
 - [`plugins/dispatch-watchtower/`](plugins/dispatch-watchtower/README.md)
   - Minimal-privilege Orca `trusted-worker` + `components` sidebar plugin (`Control Tower`) and status bar indicator (`Watchtower`).
+  - Live, Sessions and Routing tabs in English or Simplified Chinese. Configure primary and fallback models in Routing and query them with the skill helper.
   - Subscribes to `agent.status.changed`, `workspace.created`, `workspace.removed`, and `agent.tool.after` to surface L1/L2/L3 health escalations and browse read-only local session metadata (`agent.listSessions`).
   - Feasibility notes in [`plugins/dispatch-watchtower/docs/PROBE.md`](plugins/dispatch-watchtower/docs/PROBE.md).
 
@@ -19,10 +21,10 @@ Multi-agent orchestration toolkit for [Orca](https://orca.stably.ai): unified Bo
 
 ### Option A — Local Install (Recommended for Daily Use)
 
-Clone this repository, validate the plugin folder, and run `orca plugin install`:
+Set `REPOSITORY_URL` to the clone URL for this repository, validate the plugin folder, and run `orca plugin install`:
 
 ```bash
-git clone https://github.com/z652011350/orca-dispatch-kit.git
+git clone "$REPOSITORY_URL" orca-dispatch-kit
 cd orca-dispatch-kit
 
 # 1. Static validation & panel render check (optional but recommended)
@@ -93,6 +95,10 @@ ln -sfn ../../.agents/skills/orca-model-routing ~/.claude/skills/orca-model-rout
 Run the bundled helpers:
 
 ```bash
+# View all routes or query the heavy engineering slot
+python3 ~/.agents/skills/orca-model-routing/scripts/get_routing.py
+python3 ~/.agents/skills/orca-model-routing/scripts/get_routing.py --slot S2 --json
+
 # Zero-LLM-cost quota & channel readiness probe
 python3 ~/.agents/skills/orca-model-routing/scripts/check_quota.py --probe-pi
 
