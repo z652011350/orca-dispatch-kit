@@ -61,8 +61,8 @@ before contacting anyone. The card shows delivery, skips and errors.
    for the worktree ID. Skip ambiguous or unmanaged tasks.
 3. Run `orca orchestration worker-show --dispatch <id> --environment local --full --json`
    before every ping. Skip exited or finished dispatches. For a silence alert,
-   also skip a live dispatch whose native activity is `active`. Explicit tool
-   failures still warrant inspection even while a task is active.
+   also skip a live dispatch whose native activity is `working` or `active`.
+   Explicit tool failures still warrant inspection even while a task is active.
 4. Send a local handoff with `--from plugin:dispatch-watchtower --type handoff`.
    A valid originating chat ID is passed via `--chat`. Otherwise Orca uses the
    coordinator's default chat. The message includes the dispatch ID, workspace,

@@ -169,18 +169,20 @@ test('completed, exited or changed dispatches are stale and consume no cooldown 
   }
 })
 
-test('native active verdict suppresses idle pings only, and is always checked again', async () => {
-  const active = { ...projection, stage: { ...stage, activity: 'active' } }
-  const { wake, calls } = fixture({ 'worker-show': json({ projection: active }) })
-  const state = incident()
-  assert.deepEqual(await wake(request, state), { kind: 'live_active' })
-  assert.deepEqual(state, incident())
-  assert.equal((await wake({ ...request, trigger: 'failures', failures: 2 }, state)).kind, 'sent')
-  assert.deepEqual(
-    calls.map((args) => args[1]),
-    ['ps', 'worker-list', 'worker-show', 'worker-show', 'send']
-  )
-})
+for (const activity of ['active', 'working']) {
+  test(`native live + ${activity} suppresses idle pings only and is rechecked before sending`, async () => {
+    const active = { ...projection, stage: { ...stage, activity } }
+    const { wake, calls } = fixture({ 'worker-show': json({ projection: active }) })
+    const state = incident()
+    assert.deepEqual(await wake(request, state), { kind: 'live_active' })
+    assert.deepEqual(state, incident())
+    assert.equal((await wake({ ...request, trigger: 'failures', failures: 2 }, state)).kind, 'sent')
+    assert.deepEqual(
+      calls.map((args) => args[1]),
+      ['ps', 'worker-list', 'worker-show', 'worker-show', 'send']
+    )
+  })
+}
 
 test('automatic sends use local JSON discovery, independent TTLs, originating chat and a two-ping cap', async () => {
   let time = 600_000

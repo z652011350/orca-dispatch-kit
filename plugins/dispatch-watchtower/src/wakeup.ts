@@ -89,7 +89,8 @@ function checkProjection(
     ['completed', 'settled', 'failed', 'stopped'].includes(stage?.dispatch)
   )
     return { kind: 'stale' }
-  if (idle && liveness?.verdict === 'live' && stage?.activity === 'active') return { kind: 'live_active' }
+  if (idle && liveness?.verdict === 'live' && ['active', 'working'].includes(stage?.activity))
+    return { kind: 'live_active' }
   if (typeof stage?.dispatch !== 'string' || !stage.dispatch) return { kind: 'error' }
 }
 
