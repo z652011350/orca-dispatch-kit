@@ -86,7 +86,8 @@ function message(req: WakeRequest, workspace: Workspace, now: number) {
         '工作区 ' + name + ' · 分支 ' + branch + ' · 任务 #' + id + ' · ' + reason,
         '先核对任务的实时状态，聊天模式下的长任务可能仍在运行。若有失败，先查第一次失败的原因。',
         '若已到 L2 或确认卡住，运行 ' + review + '，考虑请另一模型家族做只读复核。',
-        '只有达到 L3 条件（等待人工处理、上游限流或中断）才打扰负责人。'
+        '只有达到 L3 条件（等待人工处理、上游限流或中断）才打扰负责人。',
+        '本消息由调度塔自动触发，无需回复（回复无法送达插件）；请在你的会话里直接核查并处理。'
       ]
     : [
         'Workspace ' + name + ' · Branch ' + branch + ' · Worker #' + id + ' · ' + reason,
@@ -94,7 +95,8 @@ function message(req: WakeRequest, workspace: Workspace, now: number) {
         'At L2 or if genuinely stuck, run ' +
           review +
           ' and consider a read-only review by another model family.',
-        'Only interrupt the owner at L3 (human prompt, rate limit or upstream outage).'
+        'Only interrupt the owner at L3 (human prompt, rate limit or upstream outage).',
+        'Sent by Dispatch Watchtower; do not reply to this message. Inspect and handle it directly in your own chat.'
       ]
   return { subject, body: body.join('\n') }
 }
@@ -161,10 +163,12 @@ export function wakeBridge(run = execute, now = Date.now) {
           'send',
           '--environment',
           'local',
+          '--from',
+          'plugin:dispatch-watchtower',
           '--to',
           'bot:' + owner.bot,
           '--type',
-          'question',
+          'handoff',
           '--subject',
           subject,
           '--body',

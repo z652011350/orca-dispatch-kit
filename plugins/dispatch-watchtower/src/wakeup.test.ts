@@ -89,35 +89,47 @@ test('automatic sends use fixed local arguments, independent cooldowns, two atte
     'send',
     '--environment',
     'local',
+    '--from',
+    'plugin:dispatch-watchtower',
     '--to',
     'bot:team bot',
     '--type',
-    'question',
+    'handoff',
     '--subject',
     '[Watchtower L1] 简单看看: demo',
     '--body'
   ])
   assert.match(calls[1].at(-1)!, /fix\/build.*#abc123.*静默 10 分钟/)
   assert.match(calls[1].at(-1)!, /聊天模式/)
+  assert.equal(
+    calls[1].at(-1)!.split('\n').at(-1),
+    '本消息由调度塔自动触发，无需回复（回复无法送达插件）；请在你的会话里直接核查并处理。'
+  )
   assert.equal((await wake(request, state)).kind, 'cooldown')
   time += 59_999
   assert.equal(
     (await wake({ ...request, level: 'L2', trigger: 'failures', failures: 4 }, state)).kind,
     'sent'
   )
-  assert.equal(calls[2][9], '[Watchtower L2] 他有问题，锤他: demo')
-  assert.match(calls[2][11], /工具连续失败 4 次.*10 分钟/)
-  assert.match(calls[2][11], /get_routing.py --slot S4 --json/)
+  assert.equal(calls[2].at(-3), '[Watchtower L2] 他有问题，锤他: demo')
+  const zhBody = calls[2].at(-1)!
+  assert.match(zhBody, /工具连续失败 4 次.*10 分钟/)
+  assert.match(zhBody, /get_routing.py --slot S4 --json/)
   assert.equal((await wake(request, state)).kind, 'incident_cap')
   assert.equal(state.count, 2)
   time++
   const next = incident()
   assert.equal((await wake({ ...request, locale: 'en', level: 'L2' }, next)).kind, 'sent')
   assert.equal(calls[3][0], 'worktree')
-  assert.equal(calls[4][9], '[Watchtower L2] Bonk it: demo')
-  assert.match(calls[4][11], /Inspect the live worker first/)
-  assert.match(calls[4][11], /Only interrupt the owner at L3/)
-  assert.ok(!/[\u4e00-\u9fff]/.test(calls[4][11]))
+  assert.equal(calls[4].at(-3), '[Watchtower L2] Bonk it: demo')
+  const enBody = calls[4].at(-1)!
+  assert.match(enBody, /Inspect the live worker first/)
+  assert.match(enBody, /Only interrupt the owner at L3/)
+  assert.equal(
+    enBody.split('\n').at(-1),
+    'Sent by Dispatch Watchtower; do not reply to this message. Inspect and handle it directly in your own chat.'
+  )
+  assert.ok(!/[\u4e00-\u9fff]/.test(enBody))
 })
 
 test('CLI errors are opaque, ambiguous timeouts consume a slot, stale lookups never send', async () => {

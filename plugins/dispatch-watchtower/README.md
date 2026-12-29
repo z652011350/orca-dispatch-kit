@@ -36,10 +36,12 @@ Only new L3 alerts can trigger desktop notifications (`notifyOwner`, off by defa
 `autoWakeCoordinator` defaults to **true**. On entering L1 or escalating to L2,
 the trusted worker looks up local ownership via `orca worktree ps --since 7d`
 (60-second cache). It matches the exact path first, then a unique workspace
-name and project when known. Only a valid **under bot** owner can receive a
-local `orca orchestration send --type question`. Bot homes, ambiguous matches
-and missing owners are skipped. The CLI comes from `ORCA_CLI_COMMAND` or
-`orca`. Both commands run without a shell with a 15-second timeout.
+name and project when known. Only a valid **under bot** owner receives a
+local handoff via `orca orchestration send --from plugin:dispatch-watchtower --type handoff`.
+The plugin host has no sender terminal. Replies cannot reach the plugin,
+so the coordinator handles the alert in its own chat. Bot homes, ambiguous
+matches and missing owners are skipped. The CLI comes from `ORCA_CLI_COMMAND`
+or `orca`. Both commands run without a shell with a 15-second timeout.
 
 The alert shows delivery, skips and errors. **Ping coordinator** and
 **Bonk via coordinator** work even with automation off. Both automatic and

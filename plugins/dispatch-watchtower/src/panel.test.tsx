@@ -1,7 +1,7 @@
 import { afterEach, assert, hostError, mockHost, mount, test, type TestPanel } from 'orca/testing'
 import * as panel from './panel'
 import { defaultRouting, type RoutingConfig } from './routing-schema'
-import type { Snapshot } from './protocol'
+import type { Snapshot, WorkerView } from './protocol'
 
 let view: TestPanel | undefined
 afterEach(() => {
@@ -20,6 +20,27 @@ const empty: Snapshot = {
   warning: ''
 }
 
+function buildTask(): WorkerView {
+  const now = Date.now()
+  return {
+    name: 'Build',
+    tag: 'past',
+    runtime: 'terminal',
+    trigger: 'failures',
+    terminalId: 'term',
+    paneKey: 'pane',
+    sessionId: 'past',
+    workspaceId: null,
+    workspaceListId: null,
+    state: 'working',
+    level: 'L1',
+    failures: 2,
+    stateStartedAt: now,
+    lastActivity: now,
+    outage: false
+  }
+}
+
 test('live push, one-click diagnostic requests and manual copy fallback', async () => {
   const host = mockHost({
     requests: {
@@ -32,31 +53,10 @@ test('live push, one-click diagnostic requests and manual copy fallback', async 
   })
   view = await mount(panel, { host })
   assert.ok(view.find({ label: 'No active workers' }))
-  const now = Date.now()
   await view.post('tower.changed', {
-    workers: [
-      {
-        name: 'Build',
-        tag: 'past',
-        runtime: 'terminal',
-        trigger: 'failures',
-        terminalId: 'term',
-        paneKey: 'pane',
-        sessionId: 'past',
-        workspaceId: null,
-        workspaceListId: null,
-        state: 'working',
-        level: 'L1',
-        failures: 2,
-        stateStartedAt: now,
-        lastActivity: now,
-        outage: false
-      }
-    ],
-    counts: { ...empty.counts, L1: 1 },
-    warning: '',
-    limits: empty.limits,
-    resolved: []
+    ...empty,
+    workers: [buildTask()],
+    counts: { ...empty.counts, L1: 1 }
   })
   assert.ok(view.find({ text: 'Build' }))
   assert.ok(view.find({ text: '2 consecutive tool failures' }))
@@ -70,6 +70,54 @@ test('live push, one-click diagnostic requests and manual copy fallback', async 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
   assert.deepEqual(view.refusals, [])
+})
+
+test('manual wake errors expire on fresh status, escalation or removal of the worker', async () => {
+  const task = buildTask()
+  const initial = { ...empty, workers: [task], counts: { ...empty.counts, L1: 1 } }
+  const sent = { count: 1, last: {}, status: { kind: 'sent', bot: 'team bot', manual: false } } as const
+  let stale = false
+  view = await mount(panel, {
+    host: mockHost({
+      settings: { language: 'en' },
+      requests: {
+        'quota.get': { state: 'ok', checkedAt: Date.now(), providers: [] },
+        'tower.snapshot': initial,
+        'worker.wake': () => {
+          if (stale) return { kind: 'stale' }
+          throw hostError('unavailable')
+        }
+      }
+    })
+  })
+  const button = { text: 'Ping coordinator' }
+  const failed = { type: 'Text', text: /Could not confirm the ping/ }
+  const changed = { type: 'Text', text: /Task changed/ }
+  const delivered = { text: 'Auto-pinged team bot (1/2)' }
+  await view.press(button)
+  assert.ok(view.find(failed))
+  await view.post('tower.changed', { ...initial, workers: [{ ...task, wake: sent }] })
+  assert.ok(view.find(delivered))
+  assert.equal(view.find(failed), null)
+
+  stale = true
+  await view.press(button)
+  assert.ok(view.find(changed))
+  await view.post('tower.changed', {
+    ...empty,
+    counts: { ...empty.counts, L2: 1 },
+    workers: [{ ...task, level: 'L2', failures: 4, wake: sent }]
+  })
+  assert.ok(view.find(delivered))
+  assert.equal(view.find(changed), null)
+  await view.post('tower.changed', initial)
+  assert.equal(view.find(changed), null)
+
+  await view.press(button)
+  assert.ok(view.find(changed))
+  await view.post('tower.changed', empty)
+  await view.post('tower.changed', initial)
+  assert.equal(view.find(changed), null)
 })
 
 test('sessions tab loads on demand and filters by title, agent, branch or ID', async () => {

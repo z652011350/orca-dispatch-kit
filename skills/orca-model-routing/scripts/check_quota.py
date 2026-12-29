@@ -59,6 +59,24 @@ def check_agy() -> dict:
         return {"agent": "antigravity", "ok": False, "error": str(exc)}
 
 
+def _stop_codex(proc: subprocess.Popen) -> str:
+    proc.terminate()
+    try:
+        _, stderr = proc.communicate(timeout=2)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            _, stderr = proc.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            # A descendant may still hold a pipe open after the server exits.
+            proc.poll()
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe:
+                    pipe.close()
+            return ""
+    return stderr or ""
+
+
 def check_codex() -> dict:
     binary = shutil.which("codex")
     if not binary:
@@ -71,11 +89,14 @@ def check_codex() -> dict:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            errors="replace",
             bufsize=1,
         )
     except Exception as exc:
         return {"agent": "codex", "ok": False, "error": str(exc)}
 
+    result_payload = None
+    err_msg = None
     try:
         assert proc.stdin and proc.stdout
         init_req = {
@@ -88,11 +109,9 @@ def check_codex() -> dict:
         proc.stdin.flush()
 
         rate_req_sent = False
-        deadline = time.time() + 12.0
-        result_payload = None
-        err_msg = None
+        deadline = time.monotonic() + 12.0
 
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             rlist, _, _ = select.select([proc.stdout], [], [], 0.5)
             if not rlist:
                 if proc.poll() is not None:
@@ -123,46 +142,43 @@ def check_codex() -> dict:
                     result_payload = msg.get("result")
                 break
 
-        if err_msg:
-            return {"agent": "codex", "ok": False, "error": err_msg}
-        if not result_payload:
-            stderr_tail = (proc.stderr.read() if proc.stderr else "").strip().splitlines()[:1]
-            return {"agent": "codex", "ok": False, "error": stderr_tail[0] if stderr_tail else "timeout reading account/rateLimits/read"}
-
-        windows = []
-        by_id = result_payload.get("rateLimitsByLimitId") or {}
-        entries = list(by_id.items()) if by_id else [("codex", result_payload.get("rateLimits") or {})]
-        for lid, lim in entries:
-            if not isinstance(lim, dict):
-                continue
-            label_prefix = "" if lid == "codex" else f"{lim.get('limitName') or lid} · "
-            for slot in ("primary", "secondary"):
-                w = lim.get(slot)
-                if not isinstance(w, dict) or "usedPercent" not in w:
-                    continue
-                left = round(100.0 - float(w["usedPercent"]), 1)
-                resets_ts = w.get("resetsAt")
-                resets_iso = (
-                    datetime.fromtimestamp(resets_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    if isinstance(resets_ts, (int, float))
-                    else None
-                )
-                windows.append({
-                    "name": f"{label_prefix}{fmt_span(w.get('windowDurationMins'))}",
-                    "leftPercent": left,
-                    "resetsAt": resets_iso,
-                    "low": left < 15,
-                })
-        return {"agent": "codex", "ok": True, "windows": windows}
+    except BrokenPipeError:
+        # An early exit may close stdin before the second request is sent.
+        pass
     finally:
-        try:
-            proc.terminate()
-            proc.wait(timeout=2)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+        stderr = _stop_codex(proc)
+
+    if err_msg:
+        return {"agent": "codex", "ok": False, "error": err_msg}
+    if not result_payload:
+        stderr_tail = stderr.strip().splitlines()[:1]
+        return {"agent": "codex", "ok": False, "error": stderr_tail[0] if stderr_tail else "timeout reading account/rateLimits/read"}
+
+    windows = []
+    by_id = result_payload.get("rateLimitsByLimitId") or {}
+    entries = list(by_id.items()) if by_id else [("codex", result_payload.get("rateLimits") or {})]
+    for lid, lim in entries:
+        if not isinstance(lim, dict):
+            continue
+        label_prefix = "" if lid == "codex" else f"{lim.get('limitName') or lid} · "
+        for slot in ("primary", "secondary"):
+            w = lim.get(slot)
+            if not isinstance(w, dict) or "usedPercent" not in w:
+                continue
+            left = round(100.0 - float(w["usedPercent"]), 1)
+            resets_ts = w.get("resetsAt")
+            resets_iso = (
+                datetime.fromtimestamp(resets_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                if isinstance(resets_ts, (int, float))
+                else None
+            )
+            windows.append({
+                "name": f"{label_prefix}{fmt_span(w.get('windowDurationMins'))}",
+                "leftPercent": left,
+                "resetsAt": resets_iso,
+                "low": left < 15,
+            })
+    return {"agent": "codex", "ok": True, "windows": windows}
 
 
 def check_pi_providers(probe_remote: bool, target_provider: str | None = None) -> list[dict]:

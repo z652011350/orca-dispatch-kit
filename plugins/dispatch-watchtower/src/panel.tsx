@@ -30,12 +30,12 @@ import {
 } from 'orca'
 import { messages, resolveLocale, triggerText, wakeText, type Words } from './i18n'
 import { loadRouting, Routing } from './routing-panel'
-import type { Diagnostic, Inventory, Level, Locale, Quota, Snapshot, WorkerView } from './protocol'
+import type { Diagnostic, Inventory, Level, Locale, Quota, Snapshot, WakeLevel, WorkerView } from './protocol'
 
 const tower = atom<Snapshot | null>(null)
 const quota = atom<Quota | null>(null)
 const checking = atom(false)
-const wakeError = atom<{ key: string; kind: 'error' | 'stale' } | null>(null)
+const wakeError = atom<{ key: string; level: WakeLevel; kind: 'error' | 'stale' } | null>(null)
 const loadError = atom(false)
 const language = atom<Locale>(resolveLocale('auto', env.locale))
 const languageError = atom(false)
@@ -119,10 +119,22 @@ function selectTab(value: string) {
   if (value === 'routing') return loadRouting()
 }
 
+function workerKey(w: WorkerView) {
+  return w.sessionId || w.terminalId || w.paneKey || ''
+}
+
+function wakeSuperseded(data: Snapshot, key: string, level: WakeLevel) {
+  const worker = data.workers.find((w) => workerKey(w) === key)
+  const kind = worker?.wake?.status.kind
+  return worker?.level !== level || (kind !== undefined && kind !== 'error' && kind !== 'stale')
+}
+
 export function setup(ctx: PanelContext) {
   ctx.subscriptions.push(
     plugin.on('tower.changed', (data) => {
       set(loadError, false)
+      const issue = read(wakeError)
+      if (issue && wakeSuperseded(data, issue.key, issue.level)) set(wakeError, null)
       set(tower, data)
       if (read(tab) !== 'sessions' && Date.now() - (read(quota)?.checkedAt ?? 0) >= 300_000) void loadQuota()
     }),
@@ -230,7 +242,15 @@ function QuotaCard({ t }: { t: Words }) {
 }
 
 async function ping(w: WorkerView, key: string) {
-  if (w.level !== 'L1' && w.level !== 'L2') return
+  const level = w.level
+  if (level !== 'L1' && level !== 'L2') return
+  const before = read(tower)
+  const showIssue = (kind: 'error' | 'stale') => {
+    // A push can also arrive while the manual request is in flight.
+    const latest = read(tower)
+    if (latest && latest !== before && wakeSuperseded(latest, key, level)) return
+    set(wakeError, { key, level, kind })
+  }
   set(wakeError, null)
   try {
     const status = await plugin.request(
@@ -238,23 +258,24 @@ async function ping(w: WorkerView, key: string) {
       {
         key: w.terminalId || w.paneKey || '',
         sessionId: w.sessionId,
-        level: w.level
+        level
       },
       { timeoutMs: 35_000 }
     )
-    if (status.kind === 'stale') set(wakeError, { key, kind: 'stale' })
+    if (status.kind === 'stale') showIssue('stale')
   } catch {
-    set(wakeError, { key, kind: 'error' })
+    showIssue('error')
   }
 }
 
 function WorkerCard({ worker: w, limits }: { worker: WorkerView; limits: Snapshot['limits'] }) {
   const t = words()
-  const key = w.sessionId || w.terminalId || w.paneKey || ''
+  const key = workerKey(w)
   const level = w.level
   const result = read(feedback)
   const issue = read(wakeError)
-  const wakeLine = issue?.key === key ? t.wakeStatus[issue.kind] : w.wake && wakeText(t, w.wake)
+  const wakeLine =
+    issue?.key === key && issue.level === level ? t.wakeStatus[issue.kind] : w.wake && wakeText(t, w.wake)
   return (
     <Box gap="sm" padding="sm" border radius="md" background="card" minWidth={0}>
       <Box direction="row" align="center" gap="sm">

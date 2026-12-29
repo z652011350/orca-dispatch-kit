@@ -521,6 +521,8 @@ test('manual RPC works with automation off, updates the card, and refuses stale 
   await tool({ ok: true })
   assert.equal((await worker.request('worker.wake', input)).kind, 'stale')
   assert.equal(calls.length, 2)
+  assert.equal(calls[1][calls[1].indexOf('--from') + 1], 'plugin:dispatch-watchtower')
+  assert.equal(calls[1][calls[1].indexOf('--type') + 1], 'handoff')
   assert.ok(!JSON.stringify(calls).includes('discard'))
 })
 
@@ -528,7 +530,7 @@ test('only new alert levels wake automatically, and resolution clears the incide
   const sent: string[] = []
   await start(mockHost({ results }), async (_, args) => {
     if (args[0] === 'worktree') return ps
-    sent.push(args[9])
+    sent.push(args[args.indexOf('--subject') + 1])
     return ''
   })
   await demo()
@@ -595,7 +597,7 @@ test('restarting during a pane-only alert does not replay it or spend another au
   const sent: string[] = []
   const run = async (_file: string, args: string[]) => {
     if (args[0] === 'worktree') return ps
-    sent.push(args[9])
+    sent.push(args[args.indexOf('--subject') + 1])
     return ''
   }
   const host = await start(
