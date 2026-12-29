@@ -1,0 +1,52 @@
+{
+  "manifestVersion": 2,
+  "id": "dispatch-watchtower",
+  "name": "Dispatch Watchtower",
+  "version": "0.1.0",
+  "description": "Monitor terminal agent health, review escalations and browse local session metadata. Copy buttons use a system clipboard writer.",
+  "engines": { "orca": ">=1.4.323" },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "agent:read" },
+    { "kind": "history:read" },
+    { "kind": "notifications:show" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" }
+  ],
+  "contributes": {
+    "events": [
+      { "on": "agent.status.changed" },
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" }
+    ],
+    "hooks": [{ "event": "agent.tool.after" }],
+    "panels": [
+      { "id": "tower", "title": "Control Tower", "icon": "activity", "entry": "src/panel.tsx", "ui": "components" }
+    ],
+    "statusBarItems": [
+      { "id": "health", "icon": "activity", "text": "Watchtower", "tooltip": "Terminal agent health" }
+    ],
+    "settings": [
+      {
+        "key": "failureThreshold",
+        "title": "Consecutive tool failures for L1",
+        "description": "L2 starts at twice this count.",
+        "type": "integer", "minimum": 1, "maximum": 20, "default": 2
+      },
+      {
+        "key": "idleMinutes",
+        "title": "Minutes without activity for L1",
+        "description": "Working agents only. L2 starts after twice this interval.",
+        "type": "integer", "minimum": 1, "maximum": 1440, "default": 5
+      },
+      {
+        "key": "notifyOwner",
+        "title": "Show desktop notifications for new L3 alerts",
+        "type": "boolean", "default": false
+      }
+    ]
+  }
+}
