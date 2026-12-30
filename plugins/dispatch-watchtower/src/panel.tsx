@@ -32,9 +32,13 @@ import { messages, resolveLocale, triggerText, wakeText, type Words } from './i1
 import { validSessionId } from './diagnostics'
 import { isAlert, quotaTtl } from './protocol'
 import { loadRouting, Routing } from './routing-panel'
-import type { Diagnostic, Inventory, Level, Locale, Quota, Snapshot, WakeLevel, WorkerView } from './protocol'
+import type {
+  AlertSetting, Diagnostic, Inventory, Level, Locale, Quota, Snapshot, WakeLevel, WorkerView
+} from './protocol'
 
 const tower = atom<Snapshot | null>(null)
+const savingAlert = atom(false)
+const alertError = atom<AlertSetting | null>(null)
 const quota = atom<Quota | null>(null)
 const checking = atom(false)
 const wakeError = atom<{ key: string; level: WakeLevel; kind: 'error' | 'stale' } | null>(null)
@@ -85,10 +89,12 @@ async function toggleLanguage() {
 
 async function refresh() {
   set(loadError, false)
+  const before = read(tower)
   try {
-    set(tower, await plugin.request('tower.snapshot'))
+    const data = await plugin.request('tower.snapshot')
+    if (read(tower) === before) set(tower, data)
   } catch {
-    set(loadError, true)
+    if (read(tower) === before) set(loadError, true)
   }
 }
 
@@ -376,9 +382,10 @@ function WorkerCard({ worker: w, limits }: { worker: WorkerView; limits: Snapsho
 }
 
 async function clearResolved() {
+  const before = read(tower)
   try {
     const data = await plugin.request('tower.clearResolved')
-    set(tower, data)
+    if (read(tower) === before) set(tower, data)
     set(clearError, data.warning === 'storage')
   } catch {
     set(clearError, true)
@@ -420,6 +427,52 @@ function ResolvedHistory({ items }: { items: Snapshot['resolved'] }) {
 function filterStage(level: Level | null) {
   set(stage, level === read(stage) ? null : level)
   set(shown, 10)
+}
+
+async function toggleAlert(key: AlertSetting) {
+  const before = read(tower)
+  if (!before || read(savingAlert)) return
+  set(savingAlert, true)
+  set(alertError, null)
+  try {
+    const value = !before.alertSettings[key]
+    const data = await plugin.request('tower.setAlertSetting', { key, value })
+    // A newer Settings edit may have already arrived via tower.changed.
+    if (read(tower) === before) set(tower, data)
+  } catch {
+    set(alertError, key)
+  } finally {
+    set(savingAlert, false)
+  }
+}
+
+function AlertControls({ alertSettings }: { alertSettings: Snapshot['alertSettings'] }) {
+  const t = words()
+  const failed = read(alertError)
+  return (
+    <Stack gap="xs">
+      <Row gap="xs" wrap>
+        {(['autoWakeCoordinator', 'notifyOwner'] as const).map((key) => (
+          <Button
+            key={key}
+            size="xs"
+            variant={alertSettings[key] ? 'solid' : 'outline'}
+            tone={alertSettings[key] ? 'accent' : 'neutral'}
+            tooltip={key === 'autoWakeCoordinator' ? t.autoWakeHint : t.notifyHint}
+            disabled={read(savingAlert)}
+            onPress={() => toggleAlert(key)}
+          >
+            {t[key] + ' · ' + (alertSettings[key] ? t.on : t.off)}
+          </Button>
+        ))}
+      </Row>
+      {failed && (
+        <Text tone="warning" size="xs">
+          {t.alertSaveError(t[failed])}
+        </Text>
+      )}
+    </Stack>
+  )
 }
 
 function Live({ data }: { data: Snapshot }) {
@@ -471,6 +524,7 @@ function Live({ data }: { data: Snapshot }) {
           </Box>
         ))}
       </Box>
+      <AlertControls alertSettings={data.alertSettings} />
       <Collapsible title={t.showFlow} defaultOpen={false}>
         <Stack gap="xs">
           <Text size="xs">{t.flow}</Text>

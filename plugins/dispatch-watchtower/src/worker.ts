@@ -365,23 +365,31 @@ export default async function activate(orca: OrcaWorkerApi, run = execute) {
       workers: workers.sort((a, b) => rank[b.level] - rank[a.level] || b.lastActivity - a.lastActivity),
       resolved: [...store.resolved],
       limits: limit,
+      alertSettings: {
+        autoWakeCoordinator: settings.autoWakeCoordinator === true,
+        notifyOwner: settings.notifyOwner === true
+      },
       counts,
       warning: saveError ? 'storage' : warning
     }
     orca.panels.post('tower.changed', snapshot)
   }
 
+  // A failed settings write must reject the request without blocking later events.
+  function update(change: () => void | Promise<void>) {
+    const pending = queue.then(async () => {
+      const previous = store.workers
+        .filter((w) => isAlert(w.level))
+        .map((w) => ({ worker: { ...w }, info: label(w) }))
+      await change()
+      await publish(previous)
+    })
+    queue = pending.catch(() => {})
+    return pending
+  }
+
   function enqueue(change: () => void | Promise<void>) {
-    queue = queue
-      .then(async () => {
-        const previous = store.workers
-          .filter((w) => isAlert(w.level))
-          .map((w) => ({ worker: { ...w }, info: label(w) }))
-        await change()
-        await publish(previous)
-      })
-      .catch(() => orca.log('Health update failed'))
-    return queue
+    return update(change).catch(() => orca.log('Health update failed'))
   }
 
   orca.events.on('agent.status.changed', (event) =>
@@ -467,6 +475,17 @@ export default async function activate(orca: OrcaWorkerApi, run = execute) {
   })
   orca.panels.handle('tower.snapshot', async () => {
     await queue
+    return snapshot
+  })
+  orca.panels.handle('tower.setAlertSetting', async (input) => {
+    const key = input?.key
+    if ((key !== 'autoWakeCoordinator' && key !== 'notifyOwner') || typeof input.value !== 'boolean')
+      throw new Error('Invalid alert setting')
+    const { value } = input
+    await update(async () => {
+      await orca.settings.set(key, value)
+      settings = { ...settings, [key]: value }
+    })
     return snapshot
   })
   orca.panels.handle('quota.get', () => quota())

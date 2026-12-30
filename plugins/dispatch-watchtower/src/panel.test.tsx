@@ -16,6 +16,7 @@ const empty: Snapshot = {
   workers: [],
   resolved: [],
   limits: { failures: 2, idleMs: 600000 },
+  alertSettings: { autoWakeCoordinator: false, notifyOwner: false },
   counts: { working: 0, waiting: 0, L1: 0, L2: 0 },
   warning: ''
 }
@@ -39,6 +40,102 @@ function buildTask(): WorkerView {
     lastActivity: now
   }
 }
+
+test('Live switches send independent boolean requests and follow language and Settings changes', async () => {
+  let current = empty
+  const writes: unknown[] = []
+  const host = mockHost({
+    settings: { language: 'en' },
+    requests: {
+      'quota.get': { state: 'ok', checkedAt: Date.now(), providers: [] },
+      'tower.snapshot': empty,
+      'tower.setAlertSetting': (input) => {
+        writes.push(input)
+        current = { ...current, alertSettings: { ...current.alertSettings, [input.key]: input.value } }
+        return current
+      },
+      'sessions.list': { sessions: [], truncated: false }
+    }
+  })
+  view = await mount(panel, { host })
+  const wake = view.find({ type: 'Button', text: 'Auto-wake · Off' })
+  assert.ok(wake)
+  assert.equal(wake.props.variant, 'outline')
+  assert.match(String(wake.props.tooltip), /L1\/L2.*supervised local workers.*worker-show/)
+  assert.match(String(view.find({ text: 'L2 Notify · Off' })?.props.tooltip), /desktop notification/)
+  await view.press(wake)
+  assert.equal(view.find({ text: 'Auto-wake · On' })?.props.variant, 'solid')
+  await view.press({ text: 'L2 Notify · Off' })
+  assert.ok(view.find({ text: 'L2 Notify · On' }))
+  assert.deepEqual(host.callsOf('settings.set'), [])
+  await view.press({ text: '中 / EN' })
+  assert.match(String(view.find({ text: '自动唤醒 · 开' })?.props.tooltip), /本机受管.*L1\/L2.*worker-show/)
+  await view.press({ text: '自动唤醒 · 开' })
+  await view.press({ text: 'L2 提醒 · 开' })
+  assert.ok(view.find({ text: '自动唤醒 · 关' }))
+  assert.ok(view.find({ text: 'L2 提醒 · 关' }))
+  await view.select({ label: '视图' }, 'sessions')
+  assert.equal(view.find({ text: /自动唤醒/ }), null)
+  await view.post('tower.changed', { ...empty, alertSettings: { autoWakeCoordinator: false, notifyOwner: true } })
+  await view.select({ label: '视图' }, 'live')
+  assert.ok(view.find({ text: '自动唤醒 · 关' }))
+  assert.ok(view.find({ text: 'L2 提醒 · 开' }))
+  assert.deepEqual(writes, [
+    { key: 'autoWakeCoordinator', value: true },
+    { key: 'notifyOwner', value: true },
+    { key: 'autoWakeCoordinator', value: false },
+    { key: 'notifyOwner', value: false }
+  ])
+})
+
+test('a late toggle response cannot overwrite a newer Settings push', async () => {
+  const newer = { ...empty, alertSettings: { autoWakeCoordinator: true, notifyOwner: true } }
+  let push: Promise<void> | undefined
+  view = await mount(panel, {
+    host: mockHost({
+      settings: { language: 'en' },
+      requests: {
+        'quota.get': { state: 'ok', checkedAt: Date.now(), providers: [] },
+        'tower.snapshot': empty,
+        'tower.setAlertSetting': () => {
+          // Both test actions settle only once the request has returned.
+          push = view!.post('tower.changed', newer)
+          return { ...empty, alertSettings: { autoWakeCoordinator: true, notifyOwner: false } }
+        }
+      }
+    })
+  })
+  await view.press({ text: 'Auto-wake · Off' })
+  await push
+  assert.ok(view.find({ text: 'Auto-wake · On' }))
+  assert.ok(view.find({ text: 'L2 Notify · On' }))
+})
+
+test('a failed switch keeps its confirmed state and offers a localized retry', async () => {
+  let failed = true
+  view = await mount(panel, {
+    host: mockHost({
+      settings: { language: 'en' },
+      requests: {
+        'quota.get': { state: 'ok', checkedAt: Date.now(), providers: [] },
+        'tower.snapshot': empty,
+        'tower.setAlertSetting': () => {
+          if (failed) throw hostError('unavailable')
+          return { ...empty, alertSettings: { autoWakeCoordinator: true, notifyOwner: false } }
+        }
+      }
+    })
+  })
+  await view.press({ text: 'Auto-wake · Off' })
+  assert.ok(view.find({ text: /Could not save Auto-wake/ }))
+  assert.ok(view.find({ text: 'Auto-wake · Off' }))
+  await view.press({ text: '中 / EN' })
+  assert.ok(view.find({ text: /无法保存“自动唤醒”/ }))
+  failed = false
+  await view.press({ text: '自动唤醒 · 关' })
+  assert.ok(view.find({ text: '自动唤醒 · 开' }))
+  assert.equal(view.find({ text: /无法保存/ }), null)
+})
 
 test('live push, one-click diagnostic requests and manual copy fallback', async () => {
   const requests: Diagnostic[] = []

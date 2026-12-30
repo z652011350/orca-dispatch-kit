@@ -1,6 +1,6 @@
 # Dispatch Watchtower
 
-Control Tower **0.3.1** separates routine Orca prompts from L1 and L2 alerts.
+Control Tower **0.3.2** separates routine Orca prompts from L1 and L2 alerts.
 It checks session activity before escalating silence, can ping the owning coordinator
 and shows remaining quota above the model routes. In **Auto**, opening the panel reports Orca's
 language to the worker. Chinese locales select Simplified Chinese and all other
@@ -22,6 +22,14 @@ Clearing history leaves active alerts alone. Sessions filters up to
 
 ## Alerts and coordinator pings
 
+In **Live / 实时**, enable **Auto-wake / 自动唤醒** (`autoWakeCoordinator`) to ping the coordinator
+when a supervised local worker enters L1 or L2 and passes Orca's native
+`worker-show` checks. Enable **L2 Notify / L2 提醒** (`notifyOwner`) for a desktop notification
+when a task enters L2. Both buttons show their current state and default to
+**Off / 关**. Changes are saved in Orca Settings and apply to new alerts
+immediately, without replaying existing alerts. Changes made in Settings
+also update Live.
+
 | Stage | Default trigger | What to check |
 | --- | --- | --- |
 | On track / 顺畅干活 | Working below both thresholds | No intervention needed. |
@@ -31,7 +39,6 @@ Clearing history leaves active alerts alone. Sessions filters up to
 
 Waiting pauses the idle timer. It never pings a coordinator or triggers a desktop
 notification. Resuming or finishing a waiting task adds no settled alert.
-Only a new L2 alert can trigger a desktop notification (`notifyOwner`, off by default).
 
 `failureThreshold` and `idleMinutes` set L1. L2 doubles each. Before a new
 idle alert or escalation, the worker checks the latest 50 local sessions
@@ -46,8 +53,7 @@ irreversible or high-risk, or a confirmed quota or authorization problem
 leaves no way forward. Watchtower timers and tool status codes cannot
 establish any of these conditions.
 
-`autoWakeCoordinator` is **off by default**. Enable it to request automatic
-pings when a task enters L1 or L2. With it off, **Ping coordinator** (L1)
+With `autoWakeCoordinator` off, **Ping coordinator** (L1)
 and **Bonk via coordinator** (L2) still work. Both modes apply the same checks
 before contacting anyone. The card shows delivery, skips and errors.
 

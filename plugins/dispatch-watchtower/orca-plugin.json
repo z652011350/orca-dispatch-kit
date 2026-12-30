@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "dispatch-watchtower",
   "name": "Dispatch Watchtower",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Track worker health, ping owning coordinators via the local CLI, check quota with Python and edit local model routing. Uses the clipboard on request.",
   "engines": { "orca": ">=1.4.323" },
   "execution": "trusted-worker",

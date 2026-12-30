@@ -36,6 +36,17 @@ function skippedPing(kind: 'no_dispatch' | 'live_active', quietMs: number) {
 
 export default defineCheck({
   empty: { results, requests },
+  alertsOn: {
+    results,
+    requests,
+    settings: { language: 'en', autoWakeCoordinator: true, notifyOwner: true }
+  },
+  autoWakeOnly: {
+    results,
+    requests,
+    theme: 'dark',
+    settings: { language: 'zh-CN', autoWakeCoordinator: true, notifyOwner: false }
+  },
   skippedPings: {
     results,
     settings: { language: 'en', autoWakeCoordinator: false },

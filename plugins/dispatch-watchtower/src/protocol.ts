@@ -7,6 +7,7 @@ export type Level = 'working' | 'waiting' | WakeLevel
 export type ResolvedLevel = WakeLevel | 'L3'
 export type Trigger = 'human' | 'failures' | 'idle'
 export type Limits = { failures: number; idleMs: number }
+export type AlertSetting = 'autoWakeCoordinator' | 'notifyOwner'
 
 export function isAlert(level: Level): level is WakeLevel {
   return level === 'L1' || level === 'L2'
@@ -71,6 +72,7 @@ export type Snapshot = {
   workers: WorkerView[]
   resolved: Resolved[]
   counts: Record<Level, number>
+  alertSettings: Record<AlertSetting, boolean>
   limits: Limits
   warning: '' | 'partial' | 'unavailable' | 'capped' | 'storage' | 'scan'
 }
@@ -92,6 +94,7 @@ type CopyResult = { copied: boolean; command: string }
 declare module 'orca' {
   interface PluginRequests {
     'tower.snapshot': { output: Snapshot }
+    'tower.setAlertSetting': { input: { key: AlertSetting; value: boolean }; output: Snapshot }
     'tower.clearResolved': { output: Snapshot }
     'worker.wake': {
       input: { key: string; sessionId: string | null; level: WakeLevel }

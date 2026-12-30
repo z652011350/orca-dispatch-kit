@@ -1,4 +1,4 @@
-import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
+import { afterEach, assert, hostError, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import type { JsonValue, OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import { refreshActivity } from './liveness'
 import { diagnostic } from './diagnostics'
@@ -710,6 +710,130 @@ test('auto wake defaults off even for a supervised dispatch', async () => {
   await tool({ exitCode: 1 })
   assert.equal((await afterWake())?.status.kind, 'auto_wake_disabled')
   assert.deepEqual(calls, [])
+})
+
+test('alert switches persist independently, publish both values and affect only new levels', async () => {
+  const calls: string[] = []
+  const host = await start(mockHost({ results: localResults }), async (_, args) => {
+    calls.push(args[1])
+    return reply(args)
+  })
+  const off = { autoWakeCoordinator: false, notifyOwner: false }
+  assert.deepEqual((await snapshot()).alertSettings, off)
+  await demo()
+  const enabled = await worker.request('tower.setAlertSetting', { key: 'autoWakeCoordinator', value: true })
+  assert.deepEqual(enabled.alertSettings, { ...off, autoWakeCoordinator: true })
+  assert.equal(enabled.workers[0].wake?.status.kind, 'not_sent')
+  assert.deepEqual(worker.posts.at(-1)?.payload, enabled)
+  const both = await worker.request('tower.setAlertSetting', { key: 'notifyOwner', value: true })
+  assert.deepEqual(both.alertSettings, { autoWakeCoordinator: true, notifyOwner: true })
+  assert.equal(host.data().settings.autoWakeCoordinator, true)
+  assert.equal(host.data().settings.notifyOwner, true)
+  assert.deepEqual(calls, [])
+  assert.equal(host.callsOf('notifications.show').length, 0)
+  await tool({ exitCode: 1 })
+  await tool({ exitCode: 1 })
+  assert.equal((await afterWake())?.status.kind, 'sent')
+  assert.deepEqual(calls, ['ps', 'worker-list', 'worker-show', 'send'])
+  assert.equal(host.callsOf('notifications.show').length, 1)
+  await worker.request('tower.setAlertSetting', { key: 'autoWakeCoordinator', value: false })
+  await worker.request('tower.setAlertSetting', { key: 'notifyOwner', value: false })
+  await status({ sessionId: 'next' })
+  for (let i = 0; i < 4; i++) await tool({ exitCode: 1 })
+  assert.equal((await afterWake())?.status.kind, 'auto_wake_disabled')
+  assert.equal(calls.length, 4)
+  assert.equal(host.callsOf('notifications.show').length, 1)
+  assert.equal(host.data().settings.autoWakeCoordinator, false)
+  assert.equal(host.data().settings.notifyOwner, false)
+})
+
+test('new L1 and L2 alerts use confirmed writes even before any Settings event arrives', async () => {
+  const host = mockHost({ results: { ...localResults, 'settings.set': { ok: true } } })
+  const sent: string[] = []
+  await start(host, async (_, args) => {
+    if (args[1] === 'send') sent.push(args[args.indexOf('--subject') + 1])
+    return reply(args)
+  })
+  await worker.request('tower.setAlertSetting', { key: 'autoWakeCoordinator', value: true })
+  await demo()
+  assert.equal((await afterWake())?.status.kind, 'sent')
+  await worker.request('tower.setAlertSetting', { key: 'notifyOwner', value: true })
+  await tool({ exitCode: 1 })
+  await tool({ exitCode: 1 })
+  assert.equal((await afterWake())?.status.kind, 'sent')
+  assert.deepEqual(sent, ['[Watchtower L1] Quick look: demo', '[Watchtower L2] Bonk it: demo'])
+  assert.equal(host.callsOf('notifications.show').length, 1)
+})
+
+test('Settings edits publish immediately and saved switches survive a worker restart', async () => {
+  let settings!: OrcaWorkerApi['settings']
+  const host = mockHost({ results })
+  worker = await mountWorker(
+    {
+      ...main,
+      default: (orca) => {
+        settings = orca.settings
+        return main.default(orca, async () => '')
+      }
+    },
+    { host }
+  )
+  mounted = true
+  await worker.request('tower.setAlertSetting', { key: 'notifyOwner', value: true })
+  await settings.set('autoWakeCoordinator', true)
+  await settings.set('notifyOwner', false)
+  const changed = await snapshot()
+  assert.deepEqual(changed.alertSettings, { autoWakeCoordinator: true, notifyOwner: false })
+  assert.equal(worker.posts.at(-1)?.event, 'tower.changed')
+  assert.deepEqual(worker.posts.at(-1)?.payload, changed)
+  await worker.deactivate()
+  await start(host)
+  assert.deepEqual((await snapshot()).alertSettings, changed.alertSettings)
+})
+
+test('the alert request rejects unrelated keys, missing inputs and non-booleans before writing', async () => {
+  const host = await start()
+  for (const input of [
+    undefined,
+    null,
+    { key: 'language', value: true },
+    { key: 'notifyOwner', value: 1 },
+    { key: 'autoWakeCoordinator', value: 'false' },
+    { key: 'autoWakeCoordinator' }
+  ]) {
+    await assert.rejects(worker.request('tower.setAlertSetting', input as never), /Invalid alert setting/)
+  }
+  assert.deepEqual(host.callsOf('settings.set'), [])
+  assert.deepEqual((await snapshot()).alertSettings, { autoWakeCoordinator: false, notifyOwner: false })
+})
+
+test('a rejected write leaves the runtime unchanged and the event queue usable', async () => {
+  const host = await start(mockHost({ results: { ...results, 'settings.set': hostError('unavailable') } }))
+  await assert.rejects(worker.request('tower.setAlertSetting', { key: 'notifyOwner', value: true }))
+  await status()
+  for (let i = 0; i < 4; i++) await tool({ exitCode: 1 })
+  const data = await snapshot()
+  assert.equal(data.alertSettings.notifyOwner, false)
+  assert.equal(data.counts.L2, 1)
+  assert.equal(host.callsOf('notifications.show').length, 0)
+})
+
+test('disabling auto-wake cancels a pending native check before delivery', async () => {
+  let finish!: (result: string) => void
+  const projection = new Promise<string>((resolve) => {
+    finish = resolve
+  })
+  const calls: string[] = []
+  await start(supervised(), async (_, args) => {
+    calls.push(args[1])
+    return args[1] === 'worker-show' ? projection : reply(args)
+  })
+  await demo()
+  assert.equal((await afterWake())?.status.kind, 'pending')
+  await worker.request('tower.setAlertSetting', { key: 'autoWakeCoordinator', value: false })
+  finish(reply(['orchestration', 'worker-show']))
+  assert.equal((await afterWake())?.status.kind, 'stale')
+  assert.deepEqual(calls, ['ps', 'worker-list', 'worker-show'])
 })
 
 test('a workspace creation event without a verified host cannot initiate discovery', async () => {
