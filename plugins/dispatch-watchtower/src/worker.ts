@@ -6,15 +6,15 @@ import { writeClipboard } from './clipboard.mjs'
 import { registerRouting } from './routing'
 import { refreshActivity } from './liveness'
 import { execute } from './local-process.mjs'
+import { CHAT, openTask } from './navigation'
 import { quotaProbe } from './quota'
 import { wakeBridge, type Workspace } from './wakeup'
-import { isAlert } from './protocol'
+import { isAlert, sameTarget, taskTarget } from './protocol'
 import type { Locale, Resolved, Snapshot, Store, WakeLevel, WakeStatus, Worker, WorkerView } from './protocol'
 
 const KEY = 'tower.v1'
 const MAX_WORKERS = 100
 const MAX_ALERTS = 25
-const CHAT = 'structured-agent-session-'
 
 function identity(w: Pick<Worker, 'terminalId' | 'paneKey'>) {
   return w.terminalId || w.paneKey || ''
@@ -490,6 +490,19 @@ export default async function activate(orca: OrcaWorkerApi, run = execute) {
   })
   orca.panels.handle('quota.get', () => quota())
   orca.panels.handle('quota.refresh', () => quota(true))
+  orca.panels.handle('worker.open', async (input, { signal }) => {
+    await queue
+    const matches = store.workers.filter((w) => sameTarget(w, input))
+    if (matches.length !== 1) return { kind: 'stale' as const }
+    const worker = matches[0]
+    const target = taskTarget(worker)
+    // Never block health updates on CLI lookups. Recheck the original row before changing focus.
+    const current = async () => {
+      await queue
+      return !stopped && !signal.aborted && store.workers.includes(worker) && sameTarget(worker, target)
+    }
+    return openTask(orca, run, target, current, signal)
+  })
   orca.panels.handle('worker.wake', async (input) => {
     let result: Promise<WakeStatus> | undefined
     await enqueue(() => {

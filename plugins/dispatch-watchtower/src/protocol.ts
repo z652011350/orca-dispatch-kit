@@ -60,6 +60,29 @@ export type Worker = {
   level: Level
 }
 export type WorkerView = Worker & { name: string; tag: string; runtime: string; trigger: Trigger }
+export type OpenResult =
+  | { kind: 'workspace'; chatId: string }
+  | { kind: 'focused' | 'stale' | 'unavailable' | 'failed' }
+
+// A card can outlive a pane's session, or share a provider session with another pane.
+export function taskTarget(w: Worker) {
+  const { workspaceId, workspaceListId, paneKey, terminalId, sessionId, stateStartedAt } = w
+  return { workspaceId, workspaceListId, paneKey, terminalId, sessionId, stateStartedAt }
+}
+export type TaskTarget = ReturnType<typeof taskTarget>
+
+export function sameTarget(w: TaskTarget, target: TaskTarget) {
+  return (
+    !!target &&
+    w.paneKey === target.paneKey &&
+    w.terminalId === target.terminalId &&
+    w.sessionId === target.sessionId &&
+    w.workspaceId === target.workspaceId &&
+    w.workspaceListId === target.workspaceListId &&
+    w.stateStartedAt === target.stateStartedAt
+  )
+}
+
 export type Resolved = {
   level: ResolvedLevel
   at: number
@@ -96,6 +119,7 @@ declare module 'orca' {
     'tower.snapshot': { output: Snapshot }
     'tower.setAlertSetting': { input: { key: AlertSetting; value: boolean }; output: Snapshot }
     'tower.clearResolved': { output: Snapshot }
+    'worker.open': { input: TaskTarget; output: OpenResult }
     'worker.wake': {
       input: { key: string; sessionId: string | null; level: WakeLevel }
       output: WakeStatus

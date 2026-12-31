@@ -1,6 +1,6 @@
 # Dispatch Watchtower
 
-Control Tower **0.3.2** separates routine Orca prompts from L1 and L2 alerts.
+Control Tower **0.3.3** separates routine Orca prompts from L1 and L2 alerts.
 It checks session activity before escalating silence, can ping the owning coordinator
 and shows remaining quota above the model routes. In **Auto**, opening the panel reports Orca's
 language to the worker. Chinese locales select Simplified Chinese and all other
@@ -19,6 +19,33 @@ active L3 rows by Orca state and keeps historical **Settled · L3** entries.
 Clearing history leaves active alerts alone. Sessions filters up to
 50 recent local sessions by title, agent, branch or ID. See the
 [original feasibility probe](docs/PROBE.md) for producer coverage and evidence.
+
+## Opening a live task
+
+Click a Live card or focus it with Tab and press Enter or Space. Copy and ping
+buttons sit outside the navigation control. The native Orca list button
+handles pointer and keyboard input. Its press callback carries no selection
+or drag information. The fallback session ID and manual copy text are
+selectable outside the button.
+
+| Target | What the card opens |
+| --- | --- |
+| Bot chat | The existing chat in the bot’s home. The worker checks the exact local workspace and full pane key in a fresh `worktree ps` result, then requires one open chat with that Orca ID in `bot chats` before calling `bot chats open --focus`. |
+| Workspace chat | **Open workspace / 打开工作区** requests the matching workspace with `workspace.open`. Orca 1.4.327 cannot select an ordinary chat tab by ID through the plugin API or CLI. Check the tab’s **Copy Orca Session ID** against the full ID shown after clicking, especially with multiple chats. |
+| Terminal | `terminal.focus` targets the exact handle after checking `agents.list` for the workspace and matching the provider session when known. |
+
+The chat commands run locally without a shell, only on request. They can
+return titles and message previews. Navigation discards these and keeps no
+chat list. It uses neither the short card tag nor a title to choose a task.
+Remote chats, missing or ambiguous identities, changed tasks and unconfirmed
+switches show a notice. The action never sends a message or starts or resumes
+an agent. A workspace request cannot confirm which tab is in front.
+
+Version 0.3.3 adds the host grant `workspace:write` for `workspace.open` and
+`terminal.focus`. Orca bundles these with the ability to rename workspaces,
+change project visibility, open files and run built-in commands. Watchtower
+uses only the two navigation methods from this grant. Review the new grant
+when updating from 0.3.2. Settings and saved alerts keep their existing keys.
 
 ## Alerts and coordinator pings
 
@@ -144,7 +171,7 @@ before appearing again. Native chat-mode delivery depends on the producer.
 
 ## Access and local data
 
-The plugin keeps the same six host grants of `workspace:read`, `agent:read`,
+The seven host grants are `workspace:read`, `workspace:write`, `agent:read`,
 `history:read`, `notifications:show`, `storage:own` and `settings:own`.
 The trusted Node process also has local OS access for the CLI, Python,
 clipboard and routing files. Startup scans up to 20 candidate

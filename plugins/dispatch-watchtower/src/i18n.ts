@@ -53,6 +53,15 @@ const en = {
   empty: 'No active workers',
   waiting: 'Waiting for Orca activity. Chat coverage depends on the agent.',
   worker: 'Worker',
+  openTask: 'Open',
+  openWorkspace: 'Open workspace',
+  opening: 'Opening…',
+  navigation: {
+    workspace: 'Orca can only open the workspace for this chat. Check the tab’s Orca session ID before replying.',
+    stale: 'This task changed or closed. Check the current list.',
+    unavailable: 'No supported target for this task.',
+    failed: 'Could not confirm the switch. Check Orca and try again.'
+  },
   chat: 'Chat',
   terminal: 'Terminal',
   current: { L1: 'Watching', L2: 'Escalated' },
@@ -223,6 +232,15 @@ const zh: Words = {
   empty: '暂无活跃任务',
   waiting: '正在等待 Orca 上报活动，聊天模式的覆盖情况取决于智能体。',
   worker: '执行任务',
+  openTask: '打开',
+  openWorkspace: '打开工作区',
+  opening: '正在打开…',
+  navigation: {
+    workspace: '此聊天只能定位到工作区，回复前请核对页签的 Orca 会话 ID。',
+    stale: '任务已变化或关闭，请核对当前任务列表。',
+    unavailable: '此任务缺少可用的定位信息。',
+    failed: '未能确认切换结果，请检查 Orca 后重试。'
+  },
   chat: '聊天',
   terminal: '终端',
   current: { L1: '提醒中', L2: '提醒中' },

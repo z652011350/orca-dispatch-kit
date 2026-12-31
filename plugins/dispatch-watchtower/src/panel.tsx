@@ -30,10 +30,10 @@ import {
 } from 'orca'
 import { messages, resolveLocale, triggerText, wakeText, type Words } from './i18n'
 import { validSessionId } from './diagnostics'
-import { isAlert, quotaTtl } from './protocol'
+import { isAlert, quotaTtl, sameTarget, taskTarget } from './protocol'
 import { loadRouting, Routing } from './routing-panel'
 import type {
-  AlertSetting, Diagnostic, Inventory, Level, Locale, Quota, Snapshot, WakeLevel, WorkerView
+  AlertSetting, Diagnostic, Inventory, Level, Locale, OpenResult, Quota, Snapshot, TaskTarget, WakeLevel, WorkerView
 } from './protocol'
 
 const tower = atom<Snapshot | null>(null)
@@ -42,6 +42,7 @@ const alertError = atom<AlertSetting | null>(null)
 const quota = atom<Quota | null>(null)
 const checking = atom(false)
 const wakeError = atom<{ key: string; level: WakeLevel; kind: 'error' | 'stale' } | null>(null)
+const navigation = atom<{ target: TaskTarget; result: OpenResult | { kind: 'opening' } } | null>(null)
 const loadError = atom(false)
 const language = atom<Locale>(resolveLocale('auto', env.locale))
 const languageError = atom(false)
@@ -143,6 +144,9 @@ export function setup(ctx: PanelContext) {
       set(loadError, false)
       const issue = read(wakeError)
       if (issue && wakeSuperseded(data, issue.key, issue.level)) set(wakeError, null)
+      const nav = read(navigation)
+      if (nav && nav.result.kind !== 'opening' && !data.workers.some((w) => sameTarget(w, nav.target)))
+        set(navigation, null)
       set(tower, data)
       const usage = read(quota)
       if (read(tab) !== 'sessions' && (!usage || Date.now() - usage.checkedAt >= quotaTtl(usage.state)))
@@ -295,87 +299,125 @@ async function ping(w: WorkerView, key: string) {
   }
 }
 
+async function openWorker(w: WorkerView) {
+  if (read(navigation)?.result.kind === 'opening') return
+  const target = taskTarget(w)
+  set(navigation, { target, result: { kind: 'opening' } })
+  try {
+    const result = await plugin.request('worker.open', target)
+    set(navigation, result.kind === 'focused' ? null : { target, result })
+  } catch {
+    set(navigation, { target, result: { kind: 'failed' } })
+  }
+}
+
 function WorkerCard({ worker: w, limits }: { worker: WorkerView; limits: Snapshot['limits'] }) {
   const t = words()
   const key = workerKey(w)
   const level = w.level
   const alert = isAlert(level)
+  const nav = read(navigation)
+  const result = nav && sameTarget(w, nav.target) ? nav.result : null
+  const worktreeChat = w.runtime === 'chat' && w.workspaceId?.includes('::')
+  const action = worktreeChat ? t.openWorkspace : t.openTask
   const target = 'live:' + key
   const issue = read(wakeError)
   const wakeLine =
     issue?.key === key && issue.level === level ? t.wakeStatus[issue.kind] : w.wake && wakeText(t, w.wake)
   return (
-    <Box gap="sm" padding="sm" border radius="md" background="card" minWidth={0}>
-      <Box direction="row" align="center" gap="sm">
-        <Box grow minWidth={0}>
-          <Text truncate={true} weight="semibold">
-            {w.name || t.worker}
-          </Text>
-        </Box>
-        <Box shrink={false}>
-          <Time at={w.lastActivity} />
-        </Box>
-      </Box>
-      <Row align="center" gap="xs" wrap>
-        <Badge>{w.runtime === 'chat' ? t.chat : w.runtime === 'terminal' ? t.terminal : w.runtime}</Badge>
-        {w.tag && (
-          <Text size="xs" muted>
-            {'#' + w.tag}
-          </Text>
-        )}
-        {level === 'working' && <Badge tone="success">{t.stage.working}</Badge>}
-      </Row>
-      {level !== 'working' && (
-        <Callout
-          tone={tone[level]}
-          title={alert ? level + ' ' + t.stage[level] + ' · ' + t.current[level] : t.stage.waiting}
-        >
-          <Stack gap="xs">
-            <Text weight="medium">{triggerText(t, w, limits)}</Text>
-            {level === 'L1' && (
-              <Text size="xs" muted>
-                {t.next(2 * limits.failures, (2 * limits.idleMs) / 60000)}
-              </Text>
-            )}
-            <Text size="sm">{t.guidance[level]}</Text>
-            {alert && wakeLine && (
-              <Text size="xs" muted>
-                {wakeLine}
-              </Text>
-            )}
-            <Row wrap gap="xs">
-              {alert && (
-                <Button
-                  size="xs"
-                  icon="bell"
-                  disabled={w.wake?.status.kind === 'pending'}
-                  onPress={() => ping(w, key)}
-                >
-                  {t.wake[level]}
-                </Button>
+    <Box border radius="md" background="card" minWidth={0} gap="none">
+      <List label={action}>
+        <ListItem onPress={() => openWorker(w)} disabled={nav?.result.kind === 'opening'}>
+          <Box gap="sm" minWidth={0}>
+            <Box direction="row" align="center" gap="sm">
+              <Box grow minWidth={0}>
+                <Text truncate={true} weight="semibold">
+                  {w.name || t.worker}
+                </Text>
+              </Box>
+              <Box shrink={false}>
+                <Time at={w.lastActivity} />
+              </Box>
+            </Box>
+            <Row align="center" gap="xs" wrap>
+              <Badge>{w.runtime === 'chat' ? t.chat : w.runtime === 'terminal' ? t.terminal : w.runtime}</Badge>
+              {w.tag && (
+                <Text size="xs" muted>
+                  {'#' + w.tag}
+                </Text>
               )}
-              <Button
-                size="xs"
-                icon="copy"
-                variant="outline"
-                tooltip={t.copyWorkers}
-                onPress={() => copy(target, { kind: 'workers', sessionId: null })}
-              >
-                {t.workers}
-              </Button>
-              <Button
-                size="xs"
-                icon="copy"
-                variant="ghost"
-                tooltip={t.copyLive}
-                onPress={() => copy(target, { kind: 'live', sessionId: null })}
-              >
-                {t.liveCheck}
-              </Button>
+              {level === 'working' && <Badge tone="success">{t.stage.working}</Badge>}
+              <Box grow />
+              <Text size="xs" tone="accent" weight="medium">
+                {result?.kind === 'opening' ? t.opening : action + ' ↗'}
+              </Text>
             </Row>
-            <CopyFeedback target={target} />
-          </Stack>
-        </Callout>
+            {level !== 'working' && (
+              <Callout
+                tone={tone[level]}
+                title={alert ? level + ' ' + t.stage[level] + ' · ' + t.current[level] : t.stage.waiting}
+              >
+                <Stack gap="xs">
+                  <Text weight="medium">{triggerText(t, w, limits)}</Text>
+                  {level === 'L1' && (
+                    <Text size="xs" muted>
+                      {t.next(2 * limits.failures, (2 * limits.idleMs) / 60000)}
+                    </Text>
+                  )}
+                  <Text size="sm">{t.guidance[level]}</Text>
+                  {alert && wakeLine && (
+                    <Text size="xs" muted>
+                      {wakeLine}
+                    </Text>
+                  )}
+                </Stack>
+              </Callout>
+            )}
+          </Box>
+        </ListItem>
+      </List>
+      {result && result.kind !== 'opening' && result.kind !== 'focused' && (
+        <Box padding="sm" gap="xs">
+          <Text size="xs" tone={result.kind === 'workspace' ? 'neutral' : 'warning'}>
+            {t.navigation[result.kind]}
+          </Text>
+          {result.kind === 'workspace' && <Text size="xs" muted>{'orca_session_id:' + result.chatId}</Text>}
+        </Box>
+      )}
+      {level !== 'working' && (
+        <Box gap="xs" padding="sm">
+          <Row wrap gap="xs">
+            {alert && (
+              <Button
+                size="xs"
+                icon="bell"
+                disabled={w.wake?.status.kind === 'pending'}
+                onPress={() => ping(w, key)}
+              >
+                {t.wake[level]}
+              </Button>
+            )}
+            <Button
+              size="xs"
+              icon="copy"
+              variant="outline"
+              tooltip={t.copyWorkers}
+              onPress={() => copy(target, { kind: 'workers', sessionId: null })}
+            >
+              {t.workers}
+            </Button>
+            <Button
+              size="xs"
+              icon="copy"
+              variant="ghost"
+              tooltip={t.copyLive}
+              onPress={() => copy(target, { kind: 'live', sessionId: null })}
+            >
+              {t.liveCheck}
+            </Button>
+          </Row>
+          <CopyFeedback target={target} />
+        </Box>
       )}
     </Box>
   )
@@ -483,6 +525,7 @@ function Live({ data }: { data: Snapshot }) {
     : usage?.state === 'error'
       ? t.quotaError
       : ''
+  const nav = read(navigation)
   const filter = read(stage)
   const matches = data.workers.filter((w) => !filter || w.level === filter)
   return (
@@ -537,6 +580,9 @@ function Live({ data }: { data: Snapshot }) {
           </Text>
         </Stack>
       </Collapsible>
+      {nav && nav.result.kind !== 'opening' && !data.workers.some((w) => sameTarget(w, nav.target)) && (
+        <Text tone="warning" size="xs">{t.navigation.stale}</Text>
+      )}
       {!matches.length && (
         <EmptyState
           icon="terminal"

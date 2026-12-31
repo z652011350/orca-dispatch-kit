@@ -1,7 +1,7 @@
 import { afterEach, assert, hostError, mockHost, mount, test, type TestPanel } from 'orca/testing'
 import * as panel from './panel'
 import { defaultRouting, type RoutingConfig } from './routing-schema'
-import type { Diagnostic, Snapshot, WorkerView } from './protocol'
+import { taskTarget, type Diagnostic, type Snapshot, type WorkerView } from './protocol'
 
 let view: TestPanel | undefined
 afterEach(() => {
@@ -174,6 +174,9 @@ test('live push, one-click diagnostic requests and manual copy fallback', async 
     { kind: 'live', sessionId: null }
   ])
   assert.equal(view.find({ type: 'CodeView' })?.props.code, 'read-only diagnostic')
+  assert.ok(!JSON.stringify(host.callsOf('plugin.request')).includes('worker.open'))
+  const pressable = view.find({ type: 'ListItem', text: /Build/ })
+  assert.ok(pressable && !pressable.text.includes('Ping coordinator') && !pressable.text.includes('Copy'))
   await view.press({ text: '中 / EN' })
   assert.ok(view.find({ text: '复制实时状态' }))
   assert.equal(view.find({ type: 'CodeView' }), null)
@@ -463,7 +466,7 @@ test('native Chinese, compact worker labels, stage filters and muted recovered h
   assert.ok(view.find({ type: 'RelativeTime' }))
   assert.ok(!JSON.stringify(view.tree()).includes('structured-agent-session-'))
   assert.equal(view.findAll({ type: 'Callout' }).length, 1)
-  assert.equal(view.findAll({ type: 'ListItem' }).length, 4)
+  assert.equal(view.findAll({ type: 'ListItem' }).length, 6)
   await view.press({ type: 'ListItem', text: /简单看看/ })
   assert.equal(view.find({ text: 'demo / review' }), null)
   await view.press({ type: 'ListItem', text: /简单看看/ })
@@ -678,4 +681,61 @@ test('quota stays quiet at 15%, highlights low windows and shows a single Live w
   assert.equal(view.findAll({ type: 'Callout' }).length, 1)
   assert.ok(view.find({ text: /Quota check failed/ }))
   assert.equal(refreshes, 2)
+})
+
+test('the whole Live row opens the exact pane, including identical labels and short IDs', async () => {
+  const first = {
+    ...buildTask(), level: 'working' as const, failures: 0, runtime: 'chat',
+    workspaceId: 'repo::work', terminalId: null, paneKey: 'structured-agent-session-demo-a:leaf'
+  }
+  const second = { ...first, paneKey: 'structured-agent-session-demo-b:leaf' }
+  const opens: unknown[] = []
+  const host = mockHost({
+    settings: { language: 'en' },
+    requests: {
+      'quota.get': { state: 'ok', checkedAt: Date.now(), providers: [] },
+      'tower.snapshot': { ...empty, workers: [first, second], counts: { ...empty.counts, working: 2 } },
+      'worker.open': (target) => {
+        opens.push(target)
+        return opens.length === 1 ? { kind: 'workspace', chatId: 'demo-b' } : { kind: 'focused' }
+      }
+    }
+  })
+  view = await mount(panel, { host })
+  const rows = view.findAll({ type: 'ListItem', text: /Open workspace ↗/ })
+  assert.equal(rows.length, 2)
+  assert.match(rows[1].text, /Build.*Chat.*#past.*On track/)
+  await view.press(rows[1])
+  assert.deepEqual(opens, [taskTarget(second)])
+  assert.ok(view.find({ text: /only open the workspace/ }))
+  assert.ok(view.find({ text: 'orca_session_id:demo-b' }))
+  assert.equal(view.find({ type: 'ListItem', text: /orca_session_id/ }), null)
+  await view.press({ text: '中 / EN' })
+  assert.ok(view.find({ text: /只能定位到工作区/ }))
+  await view.press(view.findAll({ type: 'ListItem', text: /打开工作区 ↗/ })[0])
+  assert.deepEqual(opens, [taskTarget(second), taskTarget(first)])
+  assert.equal(view.find({ text: /只能定位到工作区/ }), null)
+  assert.ok(!JSON.stringify(host.callsOf('plugin.request')).includes('worker.wake'))
+})
+
+test('navigation errors are localized and cleared when the worker disappears', async () => {
+  const task = buildTask()
+  const host = mockHost({
+    settings: { language: 'en' },
+    requests: {
+      'quota.get': { state: 'ok', checkedAt: Date.now(), providers: [] },
+      'tower.snapshot': { ...empty, workers: [task], counts: { ...empty.counts, L1: 1 } },
+      'worker.open': async () => {
+        throw new Error('discard')
+      }
+    }
+  })
+  view = await mount(panel, { host })
+  await view.press({ type: 'ListItem', text: /Build/ })
+  assert.ok(view.find({ text: /Could not confirm the switch/ }))
+  await view.press({ text: '中 / EN' })
+  assert.ok(view.find({ text: /未能确认切换结果/ }))
+  assert.ok(!JSON.stringify(view.tree()).includes('discard'))
+  await view.post('tower.changed', empty)
+  assert.equal(view.find({ text: /未能确认切换结果/ }), null)
 })

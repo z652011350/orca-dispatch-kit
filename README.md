@@ -12,7 +12,7 @@ Multi-agent orchestration toolkit for [Orca](https://orca.stably.ai): unified Bo
 - [`plugins/dispatch-watchtower/`](plugins/dispatch-watchtower/README.md)
   - Minimal-privilege Orca `trusted-worker` + `components` sidebar plugin (`Control Tower`) and status bar indicator (`Watchtower`).
   - Live, Sessions and Routing tabs in English or Simplified Chinese. Configure primary and fallback models in Routing and query them with the skill helper.
-  - Separates routine approval and reply prompts from L1/L2 alerts. Live copies worker inspection commands. Sessions reads local metadata (`agent.listSessions`) and copies follow-up commands for individual sessions. Coordinators handle L3 decisions through Orca's **Needs you** card.
+  - Separates routine approval and reply prompts from L1/L2 alerts. Live cards open existing bot chats, terminals or a worker’s workspace and offer inspection commands. Sessions reads local metadata (`agent.listSessions`) and copies follow-up commands for individual sessions. Coordinators handle L3 decisions through Orca's **Needs you** card.
   - Feasibility notes in [`plugins/dispatch-watchtower/docs/PROBE.md`](plugins/dispatch-watchtower/docs/PROBE.md).
 
 ## Importing `dispatch-watchtower` as an Orca Plugin
@@ -35,7 +35,7 @@ orca plugin check plugins/dispatch-watchtower --json
 orca plugin install "$(pwd)/plugins/dispatch-watchtower" --json
 ```
 
-Because `dispatch-watchtower` runs a `trusted-worker` and requests 6 minimal read/own capabilities (`workspace:read`, `agent:read`, `history:read`, `notifications:show`, `storage:own`, `settings:own`), the first install exits with code `3` (`approval_required`) without writing anything.
+The first install and the upgrade from 0.3.2 require approval (exit `3`, `approval_required`). The trusted worker requests `workspace:read`, `workspace:write`, `agent:read`, `history:read`, `notifications:show`, `storage:own` and `settings:own`. The new `workspace:write` grant lets Live open workspaces and focus terminals. Review [the full grant and chat navigation limits](plugins/dispatch-watchtower/README.md#opening-a-live-task) before approving.
 
 Review the printed grants and `approvalFingerprint`, then re-run with `--approve`:
 
